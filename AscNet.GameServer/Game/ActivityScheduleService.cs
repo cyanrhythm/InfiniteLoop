@@ -323,7 +323,6 @@ public static class ActivityScheduleService
         (51701, "MainLine2Chapter.ActivityTimeId"),
         (51903, "TaskTimeLimit.TimeId"),
         (51909, "ActivityBrief.TimeId"),
-        (51910, "SignIn.TimeId"),
         (51920, "PassportTimeLimitTaskReward.ExTimeId"),
         (51942, "NewActivityCalendarActivity.MainTimeId+NewActivityCalendarPeriod.TimeId"),
     ];
