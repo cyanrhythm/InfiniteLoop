@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { Box, Plus, Search } from '@element-plus/icons-vue';
+import { Box } from '@element-plus/icons-vue';
 import DataTable from '../components/DataTable.vue';
-import ItemPickerDialog from '../components/ItemPickerDialog.vue';
 import SectionCard from '../components/SectionCard.vue';
 import { detail, editItem, quickItem, runAction, searchCatalog, toast } from '../store';
 import { tableRows } from '../utils';
@@ -14,7 +13,6 @@ const itemEnName = ref('');
 const itemSearchText = ref('');
 const count = ref(100);
 const mode = ref<'add' | 'remove' | 'set'>('add');
-const pickerOpen = ref(false);
 const filter = ref('');
 
 const rows = computed(() => {
@@ -39,21 +37,6 @@ const columns: DataTableColumn[] = [
   { field: 'quality', label: '品质', width: 80 },
   { field: 'actions', label: '操作', width: 220, sortable: false, slot: 'actions' },
 ];
-
-function pickFromCatalog(item: ItemCatalogItem, selected: boolean) {
-  itemId.value = item.id;
-  itemName.value = item.name;
-  itemEnName.value = item.enName;
-  itemSearchText.value = item.name;
-}
-
-function onPickerSelect(item: ItemCatalogItem) {
-  pickFromCatalog(item, false);
-}
-
-function syncItemSearchText(name: string) {
-  itemSearchText.value = name;
-}
 
 async function fetchItemSuggestions(queryString: string, cb: (items: Array<{ value: string; item: ItemCatalogItem }>) => void) {
   const items = await searchCatalog(queryString.trim());
@@ -102,8 +85,7 @@ async function addQuick(item: Record<string, any>, value: number, action: 'add' 
         </div>
         <div class="gm-action-card">
           <h4>搜索与编辑</h4>
-          <p>输入道具 ID 或点击搜索，从 3000+ 道具表（中文名）中选择后，按增加 / 减少 / 设为修改。</p>
-          <el-button :icon="Search" @click="pickerOpen = true">打开道具搜索</el-button>
+          <p>在上方表单输入道具 ID，或在「搜索道具」里输入中文名 / 英文名 / ID，从 3000+ 道具表的联想结果中选择，再按增加 / 减少 / 设为修改。</p>
         </div>
         <div class="gm-action-card">
           <h4>当前背包</h4>
@@ -113,21 +95,17 @@ async function addQuick(item: Record<string, any>, value: number, action: 'add' 
       </div>
 
       <div class="gm-form-grid gm-mt-20">
-        <el-form-item label="道具 ID" class="gm-col-12 gm-col-sm-3">
-          <el-input :model-value="itemId ?? ''" placeholder="例如 2" @update:model-value="itemId = Number($event) || null">
-            <template #append>
-              <el-button :icon="Search" @click="pickerOpen = true">搜索</el-button>
-            </template>
-          </el-input>
+        <el-form-item label="道具 ID" class="gm-col-12 gm-col-sm-2">
+          <el-input :model-value="itemId ?? ''" placeholder="例如 2" @update:model-value="itemId = Number($event) || null" />
         </el-form-item>
-        <el-form-item label="道具名称（可中文搜索）" class="gm-col-12 gm-col-sm-3">
+        <el-form-item label="搜索道具（中文名 / 英文名 / ID）" class="gm-col-12 gm-col-sm-4">
           <el-autocomplete
             v-model="itemSearchText"
             class="gm-full-width"
             :fetch-suggestions="fetchItemSuggestions"
             :trigger-on-focus="true"
             clearable
-            placeholder="输入中文名 / 英文名 / ID 搜索，例如：黑卡"
+            placeholder="输入名称或 ID 搜索，例如：黑卡 或 62738"
             @select="onSuggestionSelect"
           >
             <template #default="{ item }">
@@ -174,6 +152,5 @@ async function addQuick(item: Record<string, any>, value: number, action: 'add' 
       </DataTable>
     </template>
 
-    <ItemPickerDialog v-model="pickerOpen" title="选择道具（中文名）" @select="onPickerSelect" />
   </SectionCard>
 </template>

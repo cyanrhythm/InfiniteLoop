@@ -26,10 +26,11 @@ import {
   sessions,
   toast,
 } from '../store';
-import { tableRows } from '../utils';
+import { fmtTime, tableRows } from '../utils';
 import type {
   DataTableColumn,
   LaunchGameResponse,
+  LaunchOfficialGameResponse,
   SettingsResponse,
   StopGameResponse,
 } from '../types';
@@ -52,6 +53,7 @@ const gamePathFocused = ref(false);
 const patchDirFocused = ref(false);
 const launchNote = ref('启动游戏时会先停止旧 PGR.exe 进程并自动注入/更新补丁；修改补丁文件前请先停止游戏。');
 const launching = ref(false);
+const launchingOfficial = ref(false);
 const stoppingGame = ref(false);
 const stoppingServer = ref(false);
 const applyingPatch = ref(false);
@@ -61,6 +63,7 @@ let pollTimer: number | null = null;
 const timers: number[] = [];
 
 const settings = computed(() => gameSettings.value);
+const sdk = computed(() => gameSettings.value?.sdk ?? null);
 const running = computed(() => gameSettings.value?.gameProcesses ?? []);
 const patchStateInfo = computed(() => {
   switch (gameSettings.value?.state) {
@@ -115,6 +118,18 @@ function applySettingsResponse(data: SettingsResponse) {
   gameSettings.value = data.settings;
 }
 
+function modeLabel(mode: string): string {
+  if (mode === 'official') return '官方';
+  if (mode === 'offline') return '离线';
+  return '未设置（自动识别）';
+}
+
+function accountKindLabel(kind: string): string {
+  if (kind === 'official') return '官方账号';
+  if (kind === 'offline') return '离线账号';
+  return '未知账号';
+}
+
 async function refresh() {
   await Promise.all([refreshOverview(), refreshSessions(), loadGameSettings(true)]);
 }
@@ -156,8 +171,8 @@ async function handleLaunch() {
       patchDir: patchDir.value.trim(),
     });
     applySettingsResponse(data);
-    launchNote.value = `${data.message} PID ${data.pid}，补丁文件 ${data.appliedFiles} 个，补丁服务地址 ${data.origin}`;
-    toast('游戏启动中，请稍候…');
+    launchNote.value = `${data.message} PID ${data.pid}，补丁文件 ${data.appliedFiles} 个${data.sdkSwitch?.message ? `；${data.sdkSwitch.message}` : ''}`;
+    toast('离线游戏启动中，请稍候…');
     timers.push(window.setTimeout(() => void loadGameSettings(true), 1500));
     timers.push(window.setTimeout(() => void loadGameSettings(true), 6000));
     void loadGameSettings(true);
@@ -166,6 +181,32 @@ async function handleLaunch() {
     toast(`启动失败：${errorMessage(error)}`, 'error');
   } finally {
     launching.value = false;
+  }
+}
+
+async function handleLaunchOfficial() {
+  if (!gamePath.value.trim()) {
+    toast('请先填写游戏安装目录', 'warning');
+    return;
+  }
+  launchingOfficial.value = true;
+  launchNote.value = '正在停止旧游戏进程、还原客户端补丁、切换官方 SDK 缓存并启动官方客户端…';
+  try {
+    const data = await apiPost<LaunchOfficialGameResponse>('/api/gm/game/launch-official', {
+      gamePath: gamePath.value.trim(),
+      patchDir: patchDir.value.trim(),
+    });
+    applySettingsResponse(data);
+    launchNote.value = `${data.message} PID ${data.pid}${data.sdkSwitch?.message ? `；${data.sdkSwitch.message}` : ''}`;
+    toast('官方客户端启动中，请稍候…');
+    timers.push(window.setTimeout(() => void loadGameSettings(true), 1500));
+    timers.push(window.setTimeout(() => void loadGameSettings(true), 6000));
+    void loadGameSettings(true);
+  } catch (error) {
+    launchNote.value = `启动官方失败：${errorMessage(error)}`;
+    toast(`启动官方失败：${errorMessage(error)}`, 'error');
+  } finally {
+    launchingOfficial.value = false;
   }
 }
 
@@ -286,7 +327,17 @@ onBeforeUnmount(() => {
       </div>
       <div class="gm-action-group">
         <el-button type="primary" :icon="VideoPlay" :loading="launching" :disabled="serverStopped" @click="handleLaunch">
-          启动游戏
+          启动离线
+        </el-button>
+        <el-button
+          type="warning"
+          plain
+          :icon="VideoPlay"
+          :loading="launchingOfficial"
+          :disabled="serverStopped"
+          @click="handleLaunchOfficial"
+        >
+          启动官方
         </el-button>
         <el-button
           type="danger"
@@ -372,13 +423,38 @@ onBeforeUnmount(() => {
           {{ file.name }}：{{ fileStatusLabel(file.status) }}
         </el-tag>
       </div>
+      <div v-if="sdk" class="gm-status-box-row">
+        <span class="gm-overline-text">SDK 账号缓存</span>
+        <el-tag size="small" :type="sdk.available ? 'success' : 'danger'">
+          {{ sdk.available ? '已找到' : '未找到' }}
+        </el-tag>
+        <el-tag size="small" effect="plain">当前模式：{{ modeLabel(sdk.activeProfile) }}</el-tag>
+        <el-tag
+          v-if="sdk.current.lastLoginCuid"
+          size="small"
+          :type="sdk.current.lastLoginKind === 'official' ? 'warning' : 'success'"
+        >
+          当前缓存最后登录：{{ sdk.current.lastLoginName || sdk.current.lastLoginCuid }}（{{ accountKindLabel(sdk.current.lastLoginKind) }}）
+        </el-tag>
+        <el-tag size="small" :type="sdk.profiles.official.exists ? 'success' : 'info'" effect="plain">
+          官方快照：{{ sdk.profiles.official.exists ? `${sdk.profiles.official.lastLoginName || sdk.profiles.official.lastLoginCuid} · ${fmtTime(sdk.profiles.official.savedAt)}` : '未保存' }}
+        </el-tag>
+        <el-tag size="small" :type="sdk.profiles.offline.exists ? 'success' : 'info'" effect="plain">
+          离线快照：{{ sdk.profiles.offline.exists ? `${sdk.profiles.offline.lastLoginName || sdk.profiles.offline.lastLoginCuid} · ${fmtTime(sdk.profiles.offline.savedAt)}` : '未保存' }}
+        </el-tag>
+      </div>
+      <div v-if="sdk?.available" class="gm-status-box-row">
+        <span class="gm-overline-text">SDK 目录</span>
+        <span class="gm-code gm-code-sm">{{ sdk.dataDir }}</span>
+        <span class="gm-caption">快照目录：{{ sdk.profileDir }}</span>
+      </div>
       <el-alert
         class="gm-mt-12"
         type="info"
         :closable="false"
         show-icon
         :title="launchNote"
-        description="启动游戏时会设置 ASCNET_PATCH_ORIGIN 指向当前服务端；还原补丁依赖 .ascnet-launcher/state.json 与原文件备份，不会影响玩家存档。"
+        description="启动离线：停旧游戏 → 注入补丁 → 切换离线 SDK 快照 → 带 ASCNET_PATCH_ORIGIN 启动；启动官方：停旧游戏 → 还原补丁 → 切换官方 SDK 快照 → 启动原版客户端。切换时自动保存当前 SDK 缓存快照，两边登录态相互隔离。"
       />
     </div>
 

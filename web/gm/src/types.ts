@@ -189,6 +189,46 @@ export interface GameSettings {
   serverListening: boolean;
   origin: string;
   gmUrl: string;
+  sdk: SdkSettings;
+}
+
+export interface SdkAccount {
+  cuid: string;
+  username: string;
+  loginType: string;
+  kind: string;
+}
+
+export interface SdkAccountView {
+  lastLoginCuid: string;
+  lastLoginName: string;
+  lastLoginKind: string;
+  accounts: SdkAccount[];
+}
+
+export interface SdkProfileInfo extends SdkAccountView {
+  exists: boolean;
+  savedAt: number;
+}
+
+export interface SdkSettings {
+  available: boolean;
+  dataDir: string;
+  profileDir: string;
+  activeProfile: string;
+  current: SdkAccountView;
+  profiles: {
+    official: SdkProfileInfo;
+    offline: SdkProfileInfo;
+  };
+}
+
+export interface SdkSwitchResult {
+  switched: boolean;
+  bootstrapped: boolean;
+  restored: boolean;
+  activeProfile: string;
+  message: string;
 }
 
 export interface SettingsResponse {
@@ -203,6 +243,15 @@ export interface LaunchGameResponse extends SettingsResponse {
   origin: string;
   stopped: number;
   appliedFiles: number;
+  sdkSwitch?: SdkSwitchResult;
+}
+
+export interface LaunchOfficialGameResponse extends SettingsResponse {
+  pid: number;
+  gamePath: string;
+  stopped: number;
+  patchRestored: boolean;
+  sdkSwitch?: SdkSwitchResult;
 }
 
 export interface StopGameResponse extends SettingsResponse {

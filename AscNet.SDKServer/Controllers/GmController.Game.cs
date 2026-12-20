@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text;
 using AscNet.GameServer;
 using Microsoft.AspNetCore.Http;
 using MongoDB.Bson;
@@ -16,13 +17,22 @@ namespace AscNet.SDKServer.Controllers
 
         private sealed class GameSettings
         {
-            public string GamePath { get; init; } = string.Empty;
-            public string PatchDir { get; init; } = string.Empty;
+            public string GamePath { get; set; } = string.Empty;
+            public string PatchDir { get; set; } = string.Empty;
+            public string SdkActiveProfile { get; set; } = string.Empty;
         }
 
         private sealed record PatchTarget(string RelativePath, string SourceName);
 
         private sealed record GameProcessInfo(int Pid, string Name);
+
+        private sealed record SdkAccountInfo(string Cuid, string Username, string LoginType, string Kind, string Token);
+
+        private sealed class SdkCacheInfo
+        {
+            public string LastLoginCuid { get; set; } = string.Empty;
+            public List<SdkAccountInfo> Accounts { get; set; } = [];
+        }
 
         private static IResult GetGameSettings(HttpContext ctx) =>
             Json(new { ok = true, settings = BuildSettingsData(ctx) });
@@ -67,6 +77,7 @@ namespace AscNet.SDKServer.Controllers
                 serverListening = Server.Instance.IsListening,
                 origin,
                 gmUrl = origin + "/gm",
+                sdk = BuildSdkStatus(gamePath, settings),
             };
         }
 
@@ -80,6 +91,7 @@ namespace AscNet.SDKServer.Controllers
             {
                 GamePath = doc.GetValue("gamePath", string.Empty).AsString,
                 PatchDir = doc.GetValue("patchDir", string.Empty).AsString,
+                SdkActiveProfile = doc.GetValue("sdkActiveProfile", string.Empty).AsString,
             };
         }
 
@@ -92,6 +104,7 @@ namespace AscNet.SDKServer.Controllers
                     ["_id"] = GmSettingsId,
                     ["gamePath"] = settings.GamePath,
                     ["patchDir"] = settings.PatchDir,
+                    ["sdkActiveProfile"] = settings.SdkActiveProfile,
                     ["updatedAt"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 },
                 new ReplaceOptions { IsUpsert = true });
@@ -103,11 +116,9 @@ namespace AscNet.SDKServer.Controllers
             if (body is null)
                 return Json(new { ok = false, error = "Invalid JSON body." }, StatusCodes.Status400BadRequest);
             GameSettings current = LoadGameSettings();
-            GameSettings next = new()
-            {
-                GamePath = (body.ContainsKey("gamePath") ? body.Value<string>("gamePath") ?? string.Empty : current.GamePath).Trim(),
-                PatchDir = (body.ContainsKey("patchDir") ? body.Value<string>("patchDir") ?? string.Empty : current.PatchDir).Trim(),
-            };
+            GameSettings next = new() { SdkActiveProfile = current.SdkActiveProfile };
+            next.GamePath = (body.ContainsKey("gamePath") ? body.Value<string>("gamePath") ?? string.Empty : current.GamePath).Trim();
+            next.PatchDir = (body.ContainsKey("patchDir") ? body.Value<string>("patchDir") ?? string.Empty : current.PatchDir).Trim();
             SaveGameSettings(next);
             Audit(ctx, "settings", 0, $"gamePath={next.GamePath}; patchDir={next.PatchDir}");
             return Json(new { ok = true, message = "路径设置已保存。", settings = BuildSettingsData(ctx) });
@@ -121,11 +132,8 @@ namespace AscNet.SDKServer.Controllers
             GameSettings settings = LoadGameSettings();
             if (body.ContainsKey("gamePath") || body.ContainsKey("patchDir"))
             {
-                settings = new GameSettings
-                {
-                    GamePath = (body.ContainsKey("gamePath") ? body.Value<string>("gamePath") ?? string.Empty : settings.GamePath).Trim(),
-                    PatchDir = (body.ContainsKey("patchDir") ? body.Value<string>("patchDir") ?? string.Empty : settings.PatchDir).Trim(),
-                };
+                settings.GamePath = (body.ContainsKey("gamePath") ? body.Value<string>("gamePath") ?? string.Empty : settings.GamePath).Trim();
+                settings.PatchDir = (body.ContainsKey("patchDir") ? body.Value<string>("patchDir") ?? string.Empty : settings.PatchDir).Trim();
                 SaveGameSettings(settings);
             }
 
@@ -140,10 +148,12 @@ namespace AscNet.SDKServer.Controllers
             int pid;
             int stopped;
             List<string> applied;
+            object sdkSwitch;
             lock (GameOperationLock)
             {
                 stopped = KillGameProcesses();
                 applied = ApplyPatchLocked(gamePath, patchDir);
+                sdkSwitch = SwitchSdkProfile(gamePath, "offline");
                 ProcessStartInfo startInfo = new()
                 {
                     FileName = Path.Combine(gamePath, "PGR.exe"),
@@ -169,6 +179,65 @@ namespace AscNet.SDKServer.Controllers
                 origin,
                 stopped,
                 appliedFiles = applied.Count,
+                sdkSwitch,
+                settings = BuildSettingsData(ctx),
+            });
+        }
+
+        private static async Task<IResult> LaunchOfficialGameRequest(HttpContext ctx)
+        {
+            JObject? body = await ReadJson(ctx);
+            if (body is null)
+                return Json(new { ok = false, error = "Invalid JSON body." }, StatusCodes.Status400BadRequest);
+            GameSettings settings = LoadGameSettings();
+            if (body.ContainsKey("gamePath") || body.ContainsKey("patchDir"))
+            {
+                settings.GamePath = (body.ContainsKey("gamePath") ? body.Value<string>("gamePath") ?? string.Empty : settings.GamePath).Trim();
+                settings.PatchDir = (body.ContainsKey("patchDir") ? body.Value<string>("patchDir") ?? string.Empty : settings.PatchDir).Trim();
+                SaveGameSettings(settings);
+            }
+
+            string repo = RepoRoot();
+            string gamePath = ResolvePath(settings.GamePath, repo);
+            ValidateGameDir(gamePath);
+            int pid;
+            int stopped;
+            bool patchRestored;
+            object sdkSwitch;
+            lock (GameOperationLock)
+            {
+                stopped = KillGameProcesses();
+                string statePath = Path.Combine(gamePath, ".ascnet-launcher", "state.json");
+                patchRestored = File.Exists(statePath);
+                if (patchRestored)
+                    RestorePatchLocked(gamePath);
+                sdkSwitch = SwitchSdkProfile(gamePath, "official");
+                ProcessStartInfo startInfo = new()
+                {
+                    FileName = Path.Combine(gamePath, "PGR.exe"),
+                    WorkingDirectory = gamePath,
+                    UseShellExecute = false,
+                };
+                startInfo.Environment.Remove("ASCNET_PATCH_ORIGIN");
+                Process? process = Process.Start(startInfo);
+                if (process is null)
+                    throw new InvalidOperationException("无法启动 PGR.exe。");
+                pid = process.Id;
+                process.Dispose();
+            }
+
+            Audit(ctx, "game-launch-official", 0, $"gamePath={gamePath}; pid={pid}; patchRestored={patchRestored}; stopped={stopped}");
+            string patchText = patchRestored ? "客户端补丁已还原" : "客户端已是原版";
+            string stoppedText = stopped > 0 ? $"，已停止 {stopped} 个旧游戏进程" : string.Empty;
+            return Json(new
+            {
+                ok = true,
+                message = $"{patchText}，SDK 已切换到官方缓存，游戏启动中…{stoppedText}",
+                pid,
+                gamePath,
+                patchRestored,
+                stopped,
+                sdkSwitch,
                 settings = BuildSettingsData(ctx),
             });
         }
@@ -781,6 +850,362 @@ namespace AscNet.SDKServer.Controllers
             if (File.Exists(journalPath))
                 File.Delete(journalPath);
             return restored;
+        }
+
+        // ---- CN SDK account profiles (official / offline) ----
+
+        private static string SdkProfileRoot() => Path.Combine(RepoRoot(), ".runtime", "sdk-profiles");
+
+        private static string ResolveSdkDataDir(string gamePath)
+        {
+            if (string.IsNullOrWhiteSpace(gamePath))
+                return string.Empty;
+            string configPath = Path.Combine(gamePath, "PGR_Data", "Plugins", "KRSDKRes", "KRSDKConfig.json");
+            if (!File.Exists(configPath))
+                return string.Empty;
+            try
+            {
+                JObject config = JObject.Parse(File.ReadAllText(configPath));
+                string? project = config.Value<string>("KR_ProjectId");
+                string? product = config.Value<string>("KR_ProductId");
+                if (string.IsNullOrWhiteSpace(project) || string.IsNullOrWhiteSpace(product))
+                    return string.Empty;
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                if (string.IsNullOrWhiteSpace(appData))
+                    return string.Empty;
+                return Path.Combine(appData, "KR_" + project.Trim(), product.Trim());
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+                return string.Empty;
+            }
+        }
+
+        private static string ClassifySdkAccount(string token, string loginType)
+        {
+            if (token.StartsWith("1.", StringComparison.Ordinal))
+                return "official";
+            if (token.StartsWith("0.", StringComparison.Ordinal) || (token.Length > 0 && !token.Contains('.')))
+                return "offline";
+            return loginType == "1" ? "official" : "offline";
+        }
+
+        private static SdkCacheInfo? ReadSdkCache(string directory)
+        {
+            string path = Path.Combine(directory, "KRSDKUserCache.json");
+            if (!File.Exists(path))
+                return null;
+            try
+            {
+                byte[] raw = File.ReadAllBytes(path);
+                byte[] plain = raw.Select(value => (byte)(value ^ 9)).ToArray();
+                JObject json = JObject.Parse(Encoding.UTF8.GetString(plain));
+                SdkCacheInfo info = new() { LastLoginCuid = json.Value<string>("last_login_cuid") ?? string.Empty };
+                if (json["account_list"] is JArray accounts)
+                {
+                    foreach (JToken token in accounts)
+                    {
+                        if (token is not JObject account)
+                            continue;
+                        string cuid = account.Value<string>("cuid") ?? string.Empty;
+                        string username = account.Value<string>("username") ?? string.Empty;
+                        string loginType = account["loginType"]?.ToString() ?? string.Empty;
+                        string accountToken = account.Value<string>("token") ?? string.Empty;
+                        info.Accounts.Add(new SdkAccountInfo(cuid, username, loginType, ClassifySdkAccount(accountToken, loginType), accountToken));
+                    }
+                }
+                return info;
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
+        private static List<object> SdkAccountViews(SdkCacheInfo? cache) =>
+            (cache?.Accounts ?? []).Select(account => (object)new
+            {
+                cuid = account.Cuid,
+                username = account.Username,
+                loginType = account.LoginType,
+                kind = account.Kind,
+            }).ToList();
+
+        private static object BuildSdkProfileStatus(string profileRoot, string mode)
+        {
+            string files = Path.Combine(profileRoot, mode, "files");
+            bool exists = File.Exists(Path.Combine(files, "KRSDKUserCache.json"));
+            SdkCacheInfo? cache = exists ? ReadSdkCache(files) : null;
+            SdkAccountInfo? last = cache?.Accounts.FirstOrDefault(account => account.Cuid == cache.LastLoginCuid);
+            long savedAt = 0;
+            string metaPath = Path.Combine(profileRoot, mode, "meta.json");
+            if (File.Exists(metaPath))
+            {
+                try
+                {
+                    savedAt = JObject.Parse(File.ReadAllText(metaPath)).Value<long?>("savedAt") ?? 0;
+                }
+                catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+                {
+                }
+            }
+            return new
+            {
+                exists,
+                savedAt,
+                lastLoginCuid = cache?.LastLoginCuid ?? string.Empty,
+                lastLoginName = last?.Username ?? string.Empty,
+                lastLoginKind = last?.Kind ?? string.Empty,
+                accounts = SdkAccountViews(cache),
+            };
+        }
+
+        private static object BuildSdkStatus(string gamePath, GameSettings settings)
+        {
+            string dataDir = ResolveSdkDataDir(gamePath);
+            string profileRoot = SdkProfileRoot();
+            SdkCacheInfo? current = dataDir.Length > 0 && Directory.Exists(dataDir) ? ReadSdkCache(dataDir) : null;
+            SdkAccountInfo? last = current?.Accounts.FirstOrDefault(account => account.Cuid == current.LastLoginCuid);
+            return new
+            {
+                available = dataDir.Length > 0 && Directory.Exists(dataDir),
+                dataDir,
+                profileDir = profileRoot,
+                activeProfile = settings.SdkActiveProfile ?? string.Empty,
+                current = new
+                {
+                    lastLoginCuid = current?.LastLoginCuid ?? string.Empty,
+                    lastLoginName = last?.Username ?? string.Empty,
+                    lastLoginKind = last?.Kind ?? string.Empty,
+                    accounts = SdkAccountViews(current),
+                },
+                profiles = new
+                {
+                    official = BuildSdkProfileStatus(profileRoot, "official"),
+                    offline = BuildSdkProfileStatus(profileRoot, "offline"),
+                },
+            };
+        }
+
+        private static void CopyDirectory(string source, string destination)
+        {
+            Directory.CreateDirectory(destination);
+            foreach (string directory in Directory.EnumerateDirectories(source, "*", SearchOption.AllDirectories))
+            {
+                string relative = Path.GetRelativePath(source, directory);
+                Directory.CreateDirectory(Path.Combine(destination, relative));
+            }
+            foreach (string file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+            {
+                string relative = Path.GetRelativePath(source, file);
+                File.Copy(file, Path.Combine(destination, relative), overwrite: true);
+            }
+        }
+
+        private static void TryDeleteDirectory(string path)
+        {
+            try
+            {
+                if (Directory.Exists(path))
+                    Directory.Delete(path, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        private static void SaveSdkProfile(string sdkDir, string profileRoot, string mode)
+        {
+            string modeDir = Path.Combine(profileRoot, mode);
+            string filesDir = Path.Combine(modeDir, "files");
+            Directory.CreateDirectory(modeDir);
+            string temp = Path.Combine(modeDir, "files.tmp-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                CopyDirectory(sdkDir, temp);
+                if (!File.Exists(Path.Combine(temp, "KRSDKUserCache.json")))
+                    throw new InvalidOperationException("SDK 数据目录缺少 KRSDKUserCache.json，无法保存账号快照。");
+                if (Directory.Exists(filesDir))
+                    Directory.Delete(filesDir, recursive: true);
+                Directory.Move(temp, filesDir);
+                File.WriteAllText(Path.Combine(modeDir, "meta.json"), new JObject
+                {
+                    ["mode"] = mode,
+                    ["savedAt"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                }.ToString(Formatting.Indented));
+            }
+            finally
+            {
+                TryDeleteDirectory(temp);
+            }
+        }
+
+        private static void RestoreSdkProfile(string sdkDir, string profileRoot, string mode)
+        {
+            string filesDir = Path.Combine(profileRoot, mode, "files");
+            if (!File.Exists(Path.Combine(filesDir, "KRSDKUserCache.json")))
+                throw new InvalidOperationException($"{(mode == "official" ? "官方" : "离线")} SDK 快照不存在。");
+            string? parent = Path.GetDirectoryName(sdkDir);
+            if (string.IsNullOrEmpty(parent))
+                throw new InvalidOperationException("无法确定 SDK 数据目录父路径。");
+            Directory.CreateDirectory(parent);
+            string temp = sdkDir + ".gm-restore-" + Guid.NewGuid().ToString("N");
+            string backup = sdkDir + ".gm-backup-" + Guid.NewGuid().ToString("N");
+            CopyDirectory(filesDir, temp);
+            bool movedOld = false;
+            try
+            {
+                if (Directory.Exists(sdkDir))
+                {
+                    Directory.Move(sdkDir, backup);
+                    movedOld = true;
+                }
+                Directory.Move(temp, sdkDir);
+            }
+            catch
+            {
+                if (movedOld && !Directory.Exists(sdkDir) && Directory.Exists(backup))
+                {
+                    try { Directory.Move(backup, sdkDir); } catch { }
+                }
+                TryDeleteDirectory(temp);
+                throw;
+            }
+            if (Directory.Exists(backup))
+                TryDeleteDirectory(backup);
+        }
+
+        private static void WriteXor9Json(string path, JObject json)
+        {
+            byte[] plain = new UTF8Encoding(false).GetBytes(json.ToString(Formatting.None));
+            byte[] encoded = plain.Select(value => (byte)(value ^ 9)).ToArray();
+            string temp = path + $".gm-{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllBytes(temp, encoded);
+                File.Move(temp, path, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(temp))
+                    File.Delete(temp);
+            }
+        }
+
+        private static bool TryPrepareSdkCacheForMode(string sdkDir, string mode)
+        {
+            string path = Path.Combine(sdkDir, "KRSDKUserCache.json");
+            if (!File.Exists(path))
+                return false;
+            JObject json;
+            try
+            {
+                byte[] raw = File.ReadAllBytes(path);
+                byte[] plain = raw.Select(value => (byte)(value ^ 9)).ToArray();
+                json = JObject.Parse(Encoding.UTF8.GetString(plain));
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+            if (json["account_list"] is not JArray accounts)
+                return false;
+            bool Matches(JObject account)
+            {
+                string token = account.Value<string>("token") ?? string.Empty;
+                string loginType = account["loginType"]?.ToString() ?? string.Empty;
+                return ClassifySdkAccount(token, loginType) == mode;
+            }
+            List<JObject> candidates = accounts.OfType<JObject>().Where(Matches).ToList();
+            if (candidates.Count == 0)
+                return false;
+            string lastCuid = json.Value<string>("last_login_cuid") ?? string.Empty;
+            JObject chosen = candidates.FirstOrDefault(account => account.Value<string>("cuid") == lastCuid) ?? candidates[0];
+            string cuid = chosen.Value<string>("cuid") ?? string.Empty;
+            if (cuid.Length == 0)
+                return false;
+            JObject copy = (JObject)chosen.DeepClone();
+            accounts.Remove(chosen);
+            accounts.Insert(0, copy);
+            json["last_login_cuid"] = cuid;
+            try
+            {
+                WriteXor9Json(path, json);
+                string launcherPath = Path.Combine(sdkDir, "KRSDKUserLauncherCache.json");
+                if (File.Exists(launcherPath))
+                {
+                    JArray launcher = JArray.Parse(File.ReadAllText(launcherPath));
+                    JObject? entry = launcher.OfType<JObject>().FirstOrDefault(item => item.Value<string>("cuid") == cuid);
+                    if (entry is not null)
+                    {
+                        JObject entryCopy = (JObject)entry.DeepClone();
+                        launcher.Remove(entry);
+                        launcher.Insert(0, entryCopy);
+                        string temp = launcherPath + $".gm-{Guid.NewGuid():N}.tmp";
+                        try
+                        {
+                            File.WriteAllText(temp, launcher.ToString(Formatting.None), new UTF8Encoding(false));
+                            File.Move(temp, launcherPath, overwrite: true);
+                        }
+                        finally
+                        {
+                            if (File.Exists(temp))
+                                File.Delete(temp);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static object SwitchSdkProfile(string gamePath, string mode)
+        {
+            string dataDir = ResolveSdkDataDir(gamePath);
+            string profileRoot = SdkProfileRoot();
+            if (dataDir.Length == 0)
+                return new { switched = false, bootstrapped = false, restored = false, activeProfile = mode, message = "未找到 CN KRSDK 配置，跳过 SDK 缓存切换。" };
+            if (!Directory.Exists(dataDir))
+                return new { switched = false, bootstrapped = false, restored = false, activeProfile = mode, message = "SDK 数据目录不存在，跳过缓存切换。" };
+
+            GameSettings settings = LoadGameSettings();
+            string prev = (settings.SdkActiveProfile ?? string.Empty).Trim();
+            if (prev is not ("official" or "offline"))
+            {
+                SdkCacheInfo? currentInfo = ReadSdkCache(dataDir);
+                SdkAccountInfo? last = currentInfo?.Accounts.FirstOrDefault(account => account.Cuid == currentInfo.LastLoginCuid);
+                prev = last?.Kind ?? string.Empty;
+            }
+            if (prev is "official" or "offline")
+                SaveSdkProfile(dataDir, profileRoot, prev);
+
+            string targetFiles = Path.Combine(profileRoot, mode, "files");
+            bool restored = false;
+            bool bootstrapped = false;
+            if (File.Exists(Path.Combine(targetFiles, "KRSDKUserCache.json")))
+            {
+                RestoreSdkProfile(dataDir, profileRoot, mode);
+                restored = true;
+            }
+            else if (TryPrepareSdkCacheForMode(dataDir, mode))
+            {
+                SaveSdkProfile(dataDir, profileRoot, mode);
+                bootstrapped = true;
+            }
+
+            settings = LoadGameSettings();
+            settings.SdkActiveProfile = mode;
+            SaveGameSettings(settings);
+            string modeName = mode == "official" ? "官方" : "离线";
+            string message = restored
+                ? $"已切换到{modeName} SDK 缓存快照。"
+                : bootstrapped
+                    ? $"已从当前缓存生成{modeName} SDK 缓存快照并切换。"
+                    : $"未找到{modeName}账号缓存，保留当前 SDK 缓存（首次可能需要登录一次）。";
+            return new { switched = restored || bootstrapped, bootstrapped, restored, activeProfile = mode, message };
         }
     }
 }

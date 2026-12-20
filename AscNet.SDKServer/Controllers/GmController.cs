@@ -86,6 +86,8 @@ namespace AscNet.SDKServer.Controllers
                 Guarded(ctx, () => SaveGameSettingsRequest(ctx).GetAwaiter().GetResult()));
             app.MapPost("/api/gm/game/launch", (HttpContext ctx) =>
                 Guarded(ctx, () => LaunchGameRequest(ctx).GetAwaiter().GetResult()));
+            app.MapPost("/api/gm/game/launch-official", (HttpContext ctx) =>
+                Guarded(ctx, () => LaunchOfficialGameRequest(ctx).GetAwaiter().GetResult()));
             app.MapPost("/api/gm/game/stop", (HttpContext ctx) =>
                 Guarded(ctx, () => StopGameRequest(ctx).GetAwaiter().GetResult()));
             app.MapPost("/api/gm/game/patch", (HttpContext ctx) =>
@@ -617,6 +619,7 @@ namespace AscNet.SDKServer.Controllers
                 case "stages-all": return RunCommand(session, "stage", "all");
                 case "items-max": return RunCommand(session, "item", "add", "all", "max");
                 case "guides-skip": return SkipCommonGuides(session);
+                case "newbie-tasks": return GmTaskActions.CompleteNoviceTasks(session);
                 case "all-content": return RunAllContent(session);
                 default: throw new InvalidOperationException($"Unknown action '{action}'.");
             }
@@ -757,6 +760,7 @@ namespace AscNet.SDKServer.Controllers
             Add("等级拉满", () => ExecuteAction(session, "level-max"));
             Add("主线全通", () => ExecuteAction(session, "stages-all"));
             Add("跳过通用引导", () => ExecuteAction(session, "guides-skip"));
+            Add("新手任务全完成", () => ExecuteAction(session, "newbie-tasks"));
             return string.Join("\n", parts);
         }
 

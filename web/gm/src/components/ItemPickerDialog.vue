@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { onBeforeUnmount, ref, watch } from 'vue';
 import { Search } from '@element-plus/icons-vue';
 import { catalog, catalogLoading, searchCatalog } from '../store';
 import type { ItemCatalogItem } from '../types';
@@ -15,6 +15,23 @@ const emit = defineEmits<{
 }>();
 
 const keyword = ref('');
+let searchTimer: number | null = null;
+
+function runSearch() {
+  if (searchTimer !== null) {
+    window.clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+  void searchCatalog(keyword.value.trim());
+}
+
+function scheduleSearch() {
+  if (searchTimer !== null) window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => {
+    searchTimer = null;
+    void searchCatalog(keyword.value.trim());
+  }, 220);
+}
 
 watch(
   () => props.modelValue,
@@ -22,9 +39,16 @@ watch(
     if (open) {
       keyword.value = '';
       void searchCatalog('');
+    } else if (searchTimer !== null) {
+      window.clearTimeout(searchTimer);
+      searchTimer = null;
     }
   },
 );
+
+onBeforeUnmount(() => {
+  if (searchTimer !== null) window.clearTimeout(searchTimer);
+});
 
 function close() {
   emit('update:modelValue', false);
@@ -44,18 +68,19 @@ function choose(item: ItemCatalogItem) {
     append-to-body
     @update:model-value="emit('update:modelValue', $event)"
   >
-    <el-form inline class="gm-inline-row" @submit.prevent="searchCatalog(keyword)">
+    <el-form inline class="gm-inline-row" @submit.prevent="runSearch">
       <el-form-item class="gm-inline-grow">
         <el-input
           v-model="keyword"
           placeholder="输入道具 ID、中文名或英文名搜索"
           clearable
           :prefix-icon="Search"
-          @keyup.enter="searchCatalog(keyword)"
+          @input="scheduleSearch"
+          @keyup.enter="runSearch"
         />
       </el-form-item>
       <el-form-item>
-        <el-button type="primary" :loading="catalogLoading" @click="searchCatalog(keyword)">搜索</el-button>
+        <el-button type="primary" :loading="catalogLoading" @click="runSearch">搜索</el-button>
       </el-form-item>
     </el-form>
     <div class="gm-picker-list" v-loading="catalogLoading">

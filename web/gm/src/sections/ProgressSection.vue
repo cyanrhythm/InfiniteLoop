@@ -61,6 +61,11 @@ async function savePlayer() {
           <p>补齐全部非忽略、无奖励的通用引导，跳过新手流程；当前已有 {{ detail.player.guides }} 个引导。</p>
           <el-button @click="runAction('guides-skip', '补齐通用引导')">跳过通用引导</el-button>
         </div>
+        <div class="gm-action-card">
+          <h4>新手任务</h4>
+          <p>把全部 Beginner Guide Mission 标记完成，并领取剩余的新手进度奖励与荣誉奖励。</p>
+          <el-button type="success" plain @click="runAction('newbie-tasks', '新手任务全完成')">新手任务全完成</el-button>
+        </div>
       </div>
 
       <div class="gm-mt-20">

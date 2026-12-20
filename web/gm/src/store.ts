@@ -33,6 +33,7 @@ export const logFile = ref('server');
 export const logLines = ref(200);
 export const commands = ref<CommandInfo[]>([]);
 export const gameSettings = ref<GameSettings | null>(null);
+let autoSelectFirstPlayer = true;
 export const catalog = ref<ItemCatalogItem[]>([]);
 export const catalogQuery = ref('');
 export const catalogLoading = ref(false);
@@ -96,6 +97,11 @@ export async function loadPlayers(query = playerQuery.value, silent = false) {
   try {
     const data = await apiGet<{ ok: boolean; players: PlayerSummary[] }>(`/api/gm/players?q=${encodeURIComponent(query)}`);
     players.value = data.players || [];
+    if (autoSelectFirstPlayer && selectedUid.value === null && players.value.length > 0) {
+      autoSelectFirstPlayer = false;
+      selectedUid.value = players.value[0].uid;
+      await loadDetail(true);
+    }
   } catch (error) {
     if (!silent) showError(error);
   }
@@ -126,6 +132,7 @@ export async function selectPlayer(uid: number | null) {
 }
 
 export async function handlePlayerSelect(uid: number | string | null | undefined) {
+  autoSelectFirstPlayer = false;
   if (uid === null || uid === undefined || uid === '') {
     await selectPlayer(null);
     return;

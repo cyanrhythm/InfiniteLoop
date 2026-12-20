@@ -1363,6 +1363,35 @@ namespace AscNet.GameServer.Handlers
         internal static void SeedTaskSnapshot(Session session) =>
             CollectTaskSyncDelta(session, seedOnly: true);
 
+        internal static string CompleteNoviceTasks(Session session)
+        {
+            session.player.MissionProgress ??= new MissionProgressState();
+            List<int> claimed = session.player.MissionProgress.ClaimedTaskIds;
+            int[] noviceIds = NoviceCurrentTaskIds.Value;
+            HashSet<int> existing = claimed.ToHashSet();
+            List<int> added = noviceIds.Where(id => !existing.Contains(id)).OrderBy(id => id).ToList();
+            if (added.Count > 0)
+            {
+                claimed.AddRange(added);
+                session.InvalidateClaimedTaskIdsCache();
+                session.player.Save();
+            }
+            SendCurrentTaskBatch(session, noviceIds.OrderBy(id => id).ToArray());
+            int completed = noviceIds.Count(session.GetClaimedTaskIds().Contains);
+            List<string> notes = [$"已标记全部 {noviceIds.Length} 个新手任务完成（新增 {added.Count} 个，当前 {completed}/{noviceIds.Length}）"];
+            GetNewbieRewardResponse rewardResponse = ClaimNewbieRewards(session);
+            if (rewardResponse.Code == 0)
+                notes.Add($"已领取新手进度奖励（{rewardResponse.RewardGoodsList.Count} 件）");
+            else if (rewardResponse.Code != 20026024)
+                notes.Add($"新手进度奖励领取返回码 {rewardResponse.Code}");
+            GetNewbieHonorRewardResponse honorResponse = ClaimNewbieHonorReward(session);
+            if (honorResponse.Code == 0)
+                notes.Add($"已领取新手荣誉奖励（{honorResponse.RewardGoodsList.Count} 件）");
+            else if (honorResponse.Code != 20026028)
+                notes.Add($"新手荣誉奖励领取返回码 {honorResponse.Code}");
+            return string.Join("；", notes) + "。";
+        }
+
         public static void SendTaskSync(Session session)
         {
             List<SyncTask>? changed = CollectTaskSyncDelta(session, seedOnly: false);
