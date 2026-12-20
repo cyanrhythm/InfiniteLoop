@@ -296,12 +296,25 @@ namespace AscNet.SDKServer.Controllers
             string repo = RepoRoot();
             string gamePath = ResolvePath(settings.GamePath, repo);
             ValidateGameDir(gamePath);
-            List<string> restored;
+            List<string>? restored = null;
             lock (GameOperationLock)
             {
                 if (ListGameProcesses().Count > 0)
                     throw new InvalidOperationException("游戏正在运行（PGR.exe），请先停止游戏再还原补丁。");
-                restored = RestorePatchLocked(gamePath);
+                string statePath = Path.Combine(gamePath, ".ascnet-launcher", "state.json");
+                if (File.Exists(statePath))
+                    restored = RestorePatchLocked(gamePath);
+            }
+            if (restored is null)
+            {
+                Audit(ctx, "game-restore", 0, $"gamePath={gamePath}; noop (no state.json)");
+                return Json(new
+                {
+                    ok = true,
+                    message = "客户端当前没有注入补丁，无需还原。",
+                    restoredFiles = Array.Empty<string>(),
+                    settings = BuildSettingsData(ctx),
+                });
             }
             Audit(ctx, "game-restore", 0, $"gamePath={gamePath}; restored={string.Join(',', restored)}");
             return Json(new

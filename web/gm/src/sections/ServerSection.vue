@@ -362,7 +362,7 @@ onBeforeUnmount(() => {
           type="warning"
           plain
           :loading="restoringPatch"
-          :disabled="serverStopped"
+          :disabled="serverStopped || settings?.state === 'clean'"
           @click="handleRestorePatch"
         >
           还原补丁
