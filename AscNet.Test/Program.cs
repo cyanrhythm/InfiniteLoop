@@ -437,6 +437,12 @@ namespace AscNet.Test
                     ValidateSecurityValidationConcurrency();
                     return;
                 }
+                if (args.Contains("--dbtool-demo-seed")) { SeedDbToolDemo(); return; }
+                if (args.FirstOrDefault(arg => arg == "--dbtool-only" || arg.StartsWith("--dbtool-only=")) is { } dbTool)
+                {
+                    ValidateDbTool(dbTool == "--dbtool-only" ? null : dbTool["--dbtool-only=".Length..]);
+                    return;
+                }
                 if (args.Contains("--public-hosting-only"))
                 {
                     ValidatePublicHostingHardening();
@@ -609,6 +615,16 @@ namespace AscNet.Test
                 {
                     ValidateTeamRecommendCompatibility();
                     ValidateTeamRecommendGlobalStandings();
+                    return;
+                }
+                if (args.Contains("--honor-level-only"))
+                {
+                    ValidateHonorLevelCompatibility();
+                    return;
+                }
+                if (args.Contains("--account-command-only"))
+                {
+                    ValidateAccountCommandCompatibility();
                     return;
                 }
                 if (args.Contains("--fangkuai-only"))
@@ -989,6 +1005,7 @@ namespace AscNet.Test
                     ValidateAndroidSdkConfig().GetAwaiter().GetResult();
                     ValidateAndroidNotifyLoginSerializer();
                     ValidateAndroidConfigTab().GetAwaiter().GetResult();
+                    ValidateNoticeAliases().GetAwaiter().GetResult();
                     ValidateAndroidLocalModeAccounts().GetAwaiter().GetResult();
                     ValidateAndroidGateTcpLogin().GetAwaiter().GetResult();
                     ValidateGateLoginCompatibility().GetAwaiter().GetResult();
@@ -1145,6 +1162,21 @@ namespace AscNet.Test
                 if (args.Contains("--gm-panel-spec-only"))
                 {
                     ValidateGmPanelSpec();
+                    return;
+                }
+                if (args.Contains("--account-command-only"))
+                {
+                    ValidateAccountCommandCompatibility();
+                    return;
+                }
+                if (args.Contains("--honor-level-only"))
+                {
+                    ValidateHonorLevelCompatibility();
+                    return;
+                }
+                if (args.Contains("--p2p-bridge-only"))
+                {
+                    ValidateP2PBridgeCompatibility();
                     return;
                 }
 
@@ -1779,6 +1811,8 @@ namespace AscNet.Test
                 Step("ValidateCharacterTowerCompatibility", () => ValidateCharacterTowerCompatibility());
                 Step("ValidateShopCompatibility", () => ValidateShopCompatibility());
                 Step("ValidateShopRefreshCompatibility", () => ValidateShopRefreshCompatibility());
+                Step("ValidateHonorLevelCompatibility", () => ValidateHonorLevelCompatibility());
+                Step("ValidateAccountCommandCompatibility", () => ValidateAccountCommandCompatibility());
                 Step("ValidatePurchasesCompatibility", () => ValidatePurchasesCompatibility());
                 Step("ValidateCnFirstPayCompatibility", () => ValidateCnFirstPayCompatibility());
                 Step("ValidateChatSocialCompatibility", () => ValidateChatSocialCompatibility());
@@ -1850,6 +1884,8 @@ namespace AscNet.Test
                 Step("ValidateCoatingGacha48Compatibility", () => ValidateCoatingGacha48Compatibility());
                 Step("ValidateWeaponCoatingIdSpace", () => ValidateWeaponCoatingIdSpace());
                 Step("ValidateCharacterCommandCompatibility", () => ValidateCharacterCommandCompatibility());
+                Step("ValidateAccountCommandCompatibility", () => ValidateAccountCommandCompatibility());
+                Step("ValidateHonorLevelCompatibility", () => ValidateHonorLevelCompatibility());
                 Step("ValidateBackgroundRewardGrants", () => ValidateBackgroundRewardGrants());
                 Step("ValidateGuildWarPopupActionCompatibility", () => ValidateGuildWarPopupActionCompatibility());
                 Step("ValidateVersion47ConcertStartCompatibility", () => ValidateVersion47ConcertStartCompatibility());
@@ -11112,17 +11148,18 @@ namespace AscNet.Test
             inventory.Do(basicWeaponTicket.Id, int.MinValue);
             AssertEqual(0L, grantedTicket.Count, "Basic Weapon R&D Ticket zero floor");
 
-            Type itemCommandType = RequiredAscNetGameServerType("AscNet.GameServer.Commands.ItemCommand");
+            // The bulk target lives in the build-up steps shared by /item and the database tool.
+            Type playerBuildType = RequiredAscNetGameServerType("AscNet.GameServer.Game.PlayerBuild");
             MethodInfo getBatchAddMaxTargetCount = RequiredMethod(
-                itemCommandType,
-                "GetBatchAddMaxTargetCount",
-                BindingFlags.Static | BindingFlags.NonPublic,
+                playerBuildType,
+                "BatchAddMaxTargetCount",
+                BindingFlags.Static | BindingFlags.Public,
                 [typeof(ItemTable)]);
             long batchTargetCount = (long)(getBatchAddMaxTargetCount.Invoke(null, [basicWeaponTicket])
-                ?? throw new InvalidDataException("ItemCommand.GetBatchAddMaxTargetCount returned null."));
+                ?? throw new InvalidDataException("PlayerBuild.BatchAddMaxTargetCount returned null."));
             AssertEqual(Inventory.GlobalItemMaxCount, batchTargetCount, "ItemCommand bulk add safe maximum");
             long giftBatchTargetCount = (long)(getBatchAddMaxTargetCount.Invoke(null, [gift])
-                ?? throw new InvalidDataException("ItemCommand.GetBatchAddMaxTargetCount returned null for a Gift template."));
+                ?? throw new InvalidDataException("PlayerBuild.BatchAddMaxTargetCount returned null for a Gift template."));
             AssertEqual(1L, giftBatchTargetCount, $"ItemCommand Gift bulk add safe maximum for {gift.Id} {gift.Name}");
         }
 
@@ -11592,7 +11629,7 @@ namespace AscNet.Test
                 nameof(EnterWorldChatResponse),
                 "EnterWorldChatRequest response");
             AssertEqual(0, enterWorldChatResponse.Code, "EnterWorldChatResponse Code");
-            AssertEqual(1, enterWorldChatResponse.ChannelId, "EnterWorldChatResponse retail ChannelId");
+            AssertEqual(0, enterWorldChatResponse.ChannelId, "EnterWorldChatResponse wire ChannelId (UI Channel 1)");
 
             const int getWorldChannelInfoPacketId = 11_014;
             InvokeRegisteredRequestHandler(nameof(GetWorldChannelInfoRequest), harness.Session, getWorldChannelInfoPacketId, new GetWorldChannelInfoRequest());
@@ -15268,7 +15305,7 @@ namespace AscNet.Test
                 nameof(EnterWorldChatResponse),
                 "EnterWorldChatRequest response");
             AssertEqual(0, enterWorldChatResponse.Code, "EnterWorldChatResponse Code");
-            AssertEqual(1, enterWorldChatResponse.ChannelId, "EnterWorldChatResponse retail ChannelId");
+            AssertEqual(0, enterWorldChatResponse.ChannelId, "EnterWorldChatResponse wire ChannelId (UI Channel 1)");
             if (harness.TryReadAvailablePacket("EnterWorldChatRequest unexpected post-response packet", out Packet enterWorldChatUnexpectedPacket))
                 throw new InvalidDataException($"EnterWorldChatRequest: expected only EnterWorldChatResponse before GetWorldChannelInfoRequest, got {enterWorldChatUnexpectedPacket.Type}.");
 
@@ -15498,7 +15535,7 @@ namespace AscNet.Test
                     nameof(EnterWorldChatResponse),
                     "deferred EnterWorldChatRequest response");
                 AssertEqual(0, enterWorldChatResponse.Code, "deferred EnterWorldChatResponse Code");
-                AssertEqual(1, enterWorldChatResponse.ChannelId, "deferred EnterWorldChatResponse retail ChannelId");
+                AssertEqual(0, enterWorldChatResponse.ChannelId, "deferred EnterWorldChatResponse wire ChannelId (UI Channel 1)");
                 GetWorldChannelInfoResponse worldChannelInfoResponse = ReadResponsePayload<GetWorldChannelInfoResponse>(
                     harness,
                     getWorldChannelInfoPacketId,
@@ -15539,6 +15576,38 @@ namespace AscNet.Test
             AssertEqual(0, shopInfoResponse.Code, "GetShopInfoResponse Code");
             AssertSupplyShopClientShop(shopInfoResponse.ClientShop, "GetShopInfoResponse ClientShop");
 
+            // Leap Shop 410 requires condition 770415 (any member reaches Lv.80): rejected until unlocked.
+            InvokeRegisteredRequestHandler(
+                nameof(GetShopInfoRequest),
+                harness.Session,
+                12_020,
+                new GetShopInfoRequest { Id = 410 });
+            GetShopInfoResponse lockedLeapShopResponse = ReadResponsePayload<GetShopInfoResponse>(
+                harness,
+                12_020,
+                nameof(GetShopInfoResponse),
+                "GetShopInfoRequest locked Leap Shop response");
+            AssertEqual(20030003, lockedLeapShopResponse.Code, "Locked Leap Shop returns ShopManagerShopUnOpen");
+
+            InvokeRegisteredRequestHandler(
+                nameof(GetFixedShopAllInfoRequest),
+                harness.Session,
+                12_021,
+                new GetFixedShopAllInfoRequest { IdList = [1, 410] });
+            GetFixedShopAllInfoResponse partialAllInfoResponse = ReadResponsePayload<GetFixedShopAllInfoResponse>(
+                harness,
+                12_021,
+                nameof(GetFixedShopAllInfoResponse),
+                "GetFixedShopAllInfoRequest with locked shop 410");
+            AssertEqual(0, partialAllInfoResponse.Code, "GetFixedShopAllInfoResponse with locked shop 410 does not fail batch");
+            AssertIntegerList([1], partialAllInfoResponse.ClientShopList.Select(s => (long)s.Id).ToArray(),
+                "GetFixedShopAllInfoResponse omits locked shop 410 from ClientShopList");
+            ShopValidInfo locked410Valid = partialAllInfoResponse.ShopValidInfos.Single(info => info.Id == 410);
+            AssertEqual(true, locked410Valid.IsUnShelve, "Locked shop 410 IsUnShelve");
+            AssertIntegerList([770415], locked410Valid.ConditionIds.Select(id => (long)id).ToArray(), "Locked shop 410 ConditionIds");
+
+            harness.Session.character.AddCharacter(checked((uint)TableReaderV2.Parse<CharacterTable>().First().Id)).Character.Level = 80;
+
             const int leapShopInfoPacketId = 12_006;
             InvokeRegisteredRequestHandler(
                 nameof(GetShopInfoRequest),
@@ -15550,6 +15619,7 @@ namespace AscNet.Test
                 leapShopInfoPacketId,
                 nameof(GetShopInfoResponse),
                 "GetShopInfoRequest Leap Shop response");
+            AssertEqual(0, leapShopInfoResponse.Code, "Unlocked Leap Shop GetShopInfoResponse Code");
             long[] leapWaferIds = leapShopInfoResponse.ClientShop.GoodsList
                 .Select(goods => (long)goods.RewardGoods.TemplateId)
                 .Order()
@@ -15886,8 +15956,6 @@ namespace AscNet.Test
             AssertEqual(40103, GetRequiredIntegerMember(boughtReward, "TemplateId"), "BuyResponse GoodList[0] TemplateId");
             AssertEqual(1, GetRequiredIntegerMember(boughtReward, "Count"), "BuyResponse GoodList[0] Count");
 
-            // Leap Shop 410 requires condition 770415 (any member reaches Lv.80).
-            harness.Session.character.AddCharacter(checked((uint)TableReaderV2.Parse<CharacterTable>().First().Id)).Character.Level = 80;
             SetRequiredIntegerMember(buyRequest, "ShopId", 410);
             SetRequiredIntegerMember(buyRequest, "GoodsId", 4_100_016);
             SetRequiredIntegerMember(buyRequest, "Count", 1);
@@ -15963,6 +16031,94 @@ namespace AscNet.Test
                 buyResponseType);
             AssertEqual(1, GetRequiredIntegerMember(insufficientFundsBuyResponse, "Code"), "Insufficient-funds BuyResponse Code");
             AssertEqual(975L, inventory.Items.Single(item => item.Id == 200).Count, "Insufficient-funds rejected purchase balance");
+
+            // New-account level gating for Recycle Shops (405/406 Lv.20, 402/403 Lv.40) and War Shop (2001 Lv.30).
+            const long freshId = 99_102;
+            AscNet.Common.Database.Player freshPlayer = CreateDrawCompatibilityPlayer(freshId);
+            freshPlayer.PlayerData.Level = 15;
+            AscNet.Common.Database.Inventory freshInventory = CreateDrawCompatibilityInventory(freshId,
+            [
+                new Item { Id = 23, Count = 1_000 }, // War Zone Influence
+                new Item { Id = 25, Count = 1_000 }, // 5★ Weapon Shard
+                new Item { Id = 26, Count = 1_000 }, // 6★ Weapon Shard
+                new Item { Id = 29, Count = 400 },   // 6★ Memory Shard
+            ]);
+            using LoopbackSessionHarness freshHarness = new(
+                CreateDrawCompatibilityCharacter(freshId),
+                freshPlayer,
+                freshInventory,
+                "shop-new-account-gate-test",
+                startClientLoop: false);
+            int freshPacketId = 12_100;
+
+            HashSet<uint> GetBaseShopIds()
+            {
+                InvokeRegisteredRequestHandler(nameof(GetShopBaseInfoRequest), freshHarness.Session, ++freshPacketId, new GetShopBaseInfoRequest());
+                GetShopBaseInfoResponse resp = ReadResponsePayload<GetShopBaseInfoResponse>(
+                    freshHarness, freshPacketId, nameof(GetShopBaseInfoResponse), "fresh GetShopBaseInfo");
+                return resp.ShopBaseInfoList.Select(row => Convert.ToUInt32(((IDictionary<object, object>)row)["Id"])).ToHashSet();
+            }
+            int CallShopInfo(uint shopId)
+            {
+                InvokeRegisteredRequestHandler(nameof(GetShopInfoRequest), freshHarness.Session, ++freshPacketId, new GetShopInfoRequest { Id = shopId });
+                return ReadResponsePayload<GetShopInfoResponse>(
+                    freshHarness, freshPacketId, nameof(GetShopInfoResponse), $"fresh GetShopInfo {shopId}").Code;
+            }
+            BuyResponse CallShopBuy(uint shopId, uint goodsId)
+            {
+                InvokeRegisteredRequestHandler(nameof(BuyRequest), freshHarness.Session, ++freshPacketId,
+                    new BuyRequest { ShopId = shopId, GoodsId = goodsId, Count = 1 });
+                return ReadResponsePayload<BuyResponse>(
+                    freshHarness, freshPacketId, nameof(BuyResponse), $"fresh Buy {shopId}:{goodsId}", maxPacketsToRead: 16);
+            }
+
+            // Lv.15: 405/406 (Lv.20), 2001 (Lv.30), 402/403 (Lv.40) all hidden from GetShopBaseInfo and reject with 20030003 (ShopManagerShopUnOpen).
+            HashSet<uint> lv15Bases = GetBaseShopIds();
+            AssertEqual((false, false, false, false, false),
+                (lv15Bases.Contains(402u), lv15Bases.Contains(403u), lv15Bases.Contains(405u), lv15Bases.Contains(406u), lv15Bases.Contains(2001u)),
+                "Lv.15 hides Recycle and War shops from GetShopBaseInfo");
+            AssertEqual(true, lv15Bases.Contains(1u) && lv15Bases.Contains(1422u), "Lv.15 still shows ungated Supply and Material shops");
+            AssertEqual((20030003, 20030003, 20030003), (CallShopInfo(406u), CallShopInfo(2001u), CallShopInfo(403u)),
+                "Lv.15 GetShopInfo returns ShopManagerShopUnOpen for locked Recycle/War shops");
+            AssertEqual(20030003, CallShopBuy(406u, 4060001u).Code, "Lv.15 BuyRequest on 6* Memory Shop returns ShopManagerShopUnOpen");
+            AssertEqual(20030003, CallShopBuy(2001u, 20010u).Code, "Lv.15 BuyRequest on War Shop returns ShopManagerShopUnOpen");
+            AssertEqual(20030003, CallShopBuy(403u, 4030001u).Code, "Lv.15 BuyRequest on 6* Weapon Shop returns ShopManagerShopUnOpen");
+            AssertEqual(400L, freshInventory.Items.Single(i => i.Id == 29).Count, "Rejected BuyRequest does not deduct 6* Memory Shards");
+
+            // Memory one-click fixed-list batch [1422, 4001] at Lv.15 still succeeds with Material Shop 1422.
+            InvokeRegisteredRequestHandler(nameof(GetFixedShopListRequest), freshHarness.Session, ++freshPacketId,
+                new GetFixedShopListRequest { IdList = [1422u, 4001u] });
+            GetFixedShopListResponse lv15Fixed = ReadResponsePayload<GetFixedShopListResponse>(
+                freshHarness, freshPacketId, nameof(GetFixedShopListResponse), "Lv.15 fixed shop list [1422, 4001]");
+            AssertEqual(0, lv15Fixed.Code, "Lv.15 GetFixedShopList [1422, 4001] succeeds");
+            AssertIntegerList([1422], lv15Fixed.ClientShopList.Select(s => (long)s.Id).ToArray(), "Lv.15 omits unopened guild personal shop 4001");
+
+            // Lv.20: 405/406 unlock and Condelina purchase succeeds; 2001 (Lv.30) and 402/403 (Lv.40) remain locked.
+            freshPlayer.PlayerData.Level = 20;
+            HashSet<uint> lv20Bases = GetBaseShopIds();
+            AssertEqual((false, false, true, true, false),
+                (lv20Bases.Contains(402u), lv20Bases.Contains(403u), lv20Bases.Contains(405u), lv20Bases.Contains(406u), lv20Bases.Contains(2001u)),
+                "Lv.20 unlocks Memory Recycle shops 405/406 only");
+            AssertEqual(0, CallShopInfo(406u), "Lv.20 GetShopInfo 406 succeeds");
+            AssertEqual(0, CallShopBuy(406u, 4060001u).Code, "Lv.20 buys Condelina from 6* Memory Shop");
+            AssertEqual(250L, freshInventory.Items.Single(i => i.Id == 29).Count, "Lv.20 Condelina deducts 150 6* Memory Shards");
+            AssertEqual(20030003, CallShopBuy(2001u, 20010u).Code, "Lv.20 War Shop still returns ShopManagerShopUnOpen");
+
+            // Lv.30: War Shop 2001 unlocks and purchase succeeds; Weapon Recycle shops 402/403 remain locked.
+            freshPlayer.PlayerData.Level = 30;
+            HashSet<uint> lv30Bases = GetBaseShopIds();
+            AssertEqual((false, false, true), (lv30Bases.Contains(402u), lv30Bases.Contains(403u), lv30Bases.Contains(2001u)),
+                "Lv.30 unlocks War Shop 2001 while Weapon Recycle shops stay hidden");
+            AssertEqual(0, CallShopBuy(2001u, 20010u).Code, "Lv.30 buys from War Shop 2001");
+            AssertEqual(500L, freshInventory.Items.Single(i => i.Id == 23).Count, "Lv.30 War Shop deducts 500 War Zone Influence");
+            AssertEqual(20030003, CallShopBuy(403u, 4030001u).Code, "Lv.30 6* Weapon Shop still returns ShopManagerShopUnOpen");
+
+            // Lv.40: Weapon Recycle shops 402/403 unlock and purchase succeeds.
+            freshPlayer.PlayerData.Level = 40;
+            HashSet<uint> lv40Bases = GetBaseShopIds();
+            AssertEqual((true, true), (lv40Bases.Contains(402u), lv40Bases.Contains(403u)), "Lv.40 unlocks Weapon Recycle shops 402/403");
+            AssertEqual(0, CallShopBuy(403u, 4030001u).Code, "Lv.40 buys from 6* Weapon Shop 403");
+            AssertEqual(550L, freshInventory.Items.Single(i => i.Id == 26).Count, "Lv.40 6* Weapon Shop deducts 450 6* Weapon Shards");
         }
 
         private static void AssertSupplyShopClientShop(GetShopInfoResponse.GetShopInfoResponseClientShop clientShop, string name)
@@ -21404,12 +21560,28 @@ namespace AscNet.Test
                     $"PlayerTable: expected positive EXP thresholds for terminal progression coverage, got level {penultimatePlayerLevel.Level}: {penultimatePlayerLevel.MaxExp}, level {terminalPlayerLevel.Level}: {terminalPlayerLevel.MaxExp}.");
             }
 
+            List<AscNet.Table.V2.share.player.HonorLevelTable> orderedHonorLevels = TableReaderV2.Parse<AscNet.Table.V2.share.player.HonorLevelTable>()
+                .OrderBy(row => row.HonorLevel)
+                .ToList();
+            static (long HonorLevel, long Remainder) ExpectedHonorRollover(long startHonor, long exp, List<AscNet.Table.V2.share.player.HonorLevelTable> rows)
+            {
+                long honor = Math.Max(rows[0].HonorLevel, startHonor);
+                int idx = rows.FindIndex(r => r.HonorLevel == honor);
+                while (idx >= 0 && idx + 1 < rows.Count && rows[idx].MaxExp > 0 && exp >= rows[idx].MaxExp)
+                {
+                    exp -= rows[idx].MaxExp;
+                    honor = rows[++idx].HonorLevel;
+                }
+                return (honor, exp);
+            }
+
             const long commandantPlayerId = 92_001;
             AscNet.Common.Database.Inventory terminalInventory = CreateDrawCompatibilityInventory(
                 commandantPlayerId,
                 [new Item { Id = AscNet.Common.Database.Inventory.TeamExp, Count = terminalPlayerLevel.MaxExp }]);
             AscNet.Common.Database.Player terminalPlayer = CreateDrawCompatibilityPlayer(commandantPlayerId);
             terminalPlayer.PlayerData.Level = terminalPlayerLevel.Level;
+            (long termHonor, long termRem) = ExpectedHonorRollover(terminalPlayer.PlayerData.HonorLevel, terminalPlayerLevel.MaxExp, orderedHonorLevels);
             using (LoopbackSessionHarness terminalHarness = new(
                 CreateDrawCompatibilityCharacter(commandantPlayerId),
                 terminalPlayer,
@@ -21418,7 +21590,8 @@ namespace AscNet.Test
             {
                 terminalHarness.Session.ExpSanityCheck();
                 AssertEqual(terminalPlayerLevel.Level, terminalPlayer.PlayerData.Level, "ExpSanityCheck terminal threshold level");
-                AssertEqual((long)terminalPlayerLevel.MaxExp, terminalInventory.Items.Single(item => item.Id == AscNet.Common.Database.Inventory.TeamExp).Count, "ExpSanityCheck terminal threshold retained EXP");
+                AssertEqual(termHonor, terminalPlayer.PlayerData.HonorLevel, "ExpSanityCheck terminal threshold HonorLevel");
+                AssertEqual(termRem, terminalInventory.Items.Single(item => item.Id == AscNet.Common.Database.Inventory.TeamExp).Count, "ExpSanityCheck terminal threshold post-honor EXP");
             }
 
             long crossingExp = (long)penultimatePlayerLevel.MaxExp + terminalPlayerLevel.MaxExp + 1;
@@ -21427,6 +21600,7 @@ namespace AscNet.Test
                 [new Item { Id = AscNet.Common.Database.Inventory.TeamExp, Count = crossingExp }]);
             AscNet.Common.Database.Player crossingPlayer = CreateDrawCompatibilityPlayer(commandantPlayerId + 1);
             crossingPlayer.PlayerData.Level = penultimatePlayerLevel.Level;
+            (long crossHonor, long crossRem) = ExpectedHonorRollover(crossingPlayer.PlayerData.HonorLevel, crossingExp - penultimatePlayerLevel.MaxExp, orderedHonorLevels);
             using (LoopbackSessionHarness crossingHarness = new(
                 CreateDrawCompatibilityCharacter(commandantPlayerId + 1),
                 crossingPlayer,
@@ -21435,7 +21609,8 @@ namespace AscNet.Test
             {
                 crossingHarness.Session.ExpSanityCheck();
                 AssertEqual(terminalPlayerLevel.Level, crossingPlayer.PlayerData.Level, "ExpSanityCheck penultimate crossing bounded terminal level");
-                AssertEqual(crossingExp - penultimatePlayerLevel.MaxExp, crossingInventory.Items.Single(item => item.Id == AscNet.Common.Database.Inventory.TeamExp).Count, "ExpSanityCheck penultimate crossing retained terminal surplus");
+                AssertEqual(crossHonor, crossingPlayer.PlayerData.HonorLevel, "ExpSanityCheck penultimate crossing HonorLevel");
+                AssertEqual(crossRem, crossingInventory.Items.Single(item => item.Id == AscNet.Common.Database.Inventory.TeamExp).Count, "ExpSanityCheck penultimate crossing post-honor surplus");
             }
 
             AscNet.GameServer.Commands.CommandFactory.commands.Clear();
@@ -21446,6 +21621,7 @@ namespace AscNet.Test
                 [new Item { Id = AscNet.Common.Database.Inventory.TeamExp, Count = commandExp }]);
             AscNet.Common.Database.Player commandPlayer = CreateDrawCompatibilityPlayer(commandantPlayerId + 2);
             commandPlayer.PlayerData.Level = penultimatePlayerLevel.Level;
+            (long cmdHonor, long cmdRem) = ExpectedHonorRollover(commandPlayer.PlayerData.HonorLevel, commandExp, orderedHonorLevels);
             using (LoopbackSessionHarness commandHarness = new(
                 CreateDrawCompatibilityCharacter(commandantPlayerId + 2),
                 commandPlayer,
@@ -21459,11 +21635,13 @@ namespace AscNet.Test
                     ?? throw new InvalidDataException("/level max: expected CommandFactory.CreateCommand to create command 'level'.");
                 command.Execute();
                 AssertEqual(terminalPlayerLevel.Level, commandPlayer.PlayerData.Level, "/level max post-set ExpSanityCheck terminal level");
-                AssertEqual(commandExp, commandInventory.Items.Single(item => item.Id == AscNet.Common.Database.Inventory.TeamExp).Count, "/level max post-set ExpSanityCheck retained EXP");
+                AssertEqual(cmdHonor, commandPlayer.PlayerData.HonorLevel, "/level max post-set ExpSanityCheck HonorLevel");
+                AssertEqual(cmdRem, commandInventory.Items.Single(item => item.Id == AscNet.Common.Database.Inventory.TeamExp).Count, "/level max post-set ExpSanityCheck post-honor EXP");
             }
 
             AscNet.Common.Database.Player aboveMaximumPlayer = CreateDrawCompatibilityPlayer(commandantPlayerId + 3);
             aboveMaximumPlayer.PlayerData.Level = terminalPlayerLevel.Level + 1;
+            aboveMaximumPlayer.PlayerData.HonorLevel = SessionExtensions.MaxHonorLevel;
             using (LoopbackSessionHarness aboveMaximumHarness = new(
                 CreateDrawCompatibilityCharacter(commandantPlayerId + 3),
                 aboveMaximumPlayer,
@@ -25019,6 +25197,8 @@ namespace AscNet.Test
                 "Simulated Battlefield auto-clear visible reward goods");
             AssertEqual(0L, inventory.Items.Single(item => item.Id == Inventory.ActionPoint).Count,
                 "Simulated Battlefield auto-clear action-point cost");
+            AssertEqual(60L, inventory.Items.Single(item => item.Id == Inventory.TeamExp).Count,
+                "Simulated Battlefield auto-clear player EXP");
             player.SimulatedBattlefield.RepeatChallengeLevel = 1;
             player.SimulatedBattlefield.RepeatChallengeExp = 0;
             player.SimulatedBattlefield.RepeatChallengeCleared = false;
@@ -25397,14 +25577,14 @@ namespace AscNet.Test
             AssertEqual(520, leaderLevel, "War Zone captured tier keeps the captured NPC level");
             double heroScoreRatio = (double)wzHeroChallenge.AvgScore / leaderChallenge.AvgScore;
             double legendScoreRatio = (double)legendChallenge.AvgScore / leaderChallenge.AvgScore;
-            AssertEqual((int)Math.Round(520d * Math.Pow(heroScoreRatio, 3.3) * (wzHeroChallenge.MinWaveRate + wzHeroChallenge.MaxWaveRate) / (leaderChallenge.MinWaveRate + leaderChallenge.MaxWaveRate)), heroLevel, "War Zone Hero NPC level scales by WaveRate and AvgScore^3.3 ratio");
-            AssertEqual((int)Math.Round(520d * Math.Pow(legendScoreRatio, 3.3) * (legendChallenge.MinWaveRate + legendChallenge.MaxWaveRate) / (leaderChallenge.MinWaveRate + leaderChallenge.MaxWaveRate)), legendLevel, "War Zone Legend NPC level scales by WaveRate and AvgScore^3.3 ratio");
+            AssertEqual((int)Math.Round(520d * Math.Pow(heroScoreRatio, 1.75) * (wzHeroChallenge.MinWaveRate + wzHeroChallenge.MaxWaveRate) / (leaderChallenge.MinWaveRate + leaderChallenge.MaxWaveRate)), heroLevel, "War Zone Hero NPC level scales by WaveRate and AvgScore^1.75 ratio");
+            AssertEqual((int)Math.Round(520d * Math.Pow(legendScoreRatio, 1.75) * (legendChallenge.MinWaveRate + legendChallenge.MaxWaveRate) / (leaderChallenge.MinWaveRate + leaderChallenge.MaxWaveRate)), legendLevel, "War Zone Legend NPC level scales by WaveRate and AvgScore^1.75 ratio");
             AssertEqual((int)Math.Round(520d * (vanguardChallenge.MinWaveRate + vanguardChallenge.MaxWaveRate) / (leaderChallenge.MinWaveRate + leaderChallenge.MaxWaveRate)), vanguardLevel, "War Zone Vanguard NPC level scales with the tier's WaveRate");
             AssertEqual(true, legendLevel > heroLevel && heroLevel > leaderLevel && leaderLevel > vanguardLevel, "War Zone tiers scale strictly upward from Vanguard through Legend");
             JArray legendGroups = JArray.FromObject(zoneAFight.FightData.NpcGroupList!);
             long legendWave1 = legendGroups[0]!["NpcList"]![0]!.Value<long>("Level");
             long legendWave99 = legendGroups[legendGroups.Count - 1]!["NpcList"]![0]!.Value<long>("Level");
-            long expectedLegendWave99 = (long)Math.Round(509d * Math.Pow(legendScoreRatio, 3.3) * (legendChallenge.MinWaveRate + legendChallenge.MaxWaveRate) / (leaderChallenge.MinWaveRate + leaderChallenge.MaxWaveRate));
+            long expectedLegendWave99 = (long)Math.Round(509d * Math.Pow(legendScoreRatio, 1.75) * (legendChallenge.MinWaveRate + legendChallenge.MaxWaveRate) / (leaderChallenge.MinWaveRate + leaderChallenge.MaxWaveRate));
             AssertEqual(expectedLegendWave99, legendWave99, "War Zone Legend wave 99 stays flat (no server double-ramp) and matches tier scale");
             AssertEqual(true, legendWave1 <= 200_000L && legendWave99 <= 200_000L, "War Zone NPC levels stay within the client-ramp int32-safe clamp");
             player.SimulatedBattlefield.ArenaLevel = savedWzLevel;
@@ -25541,7 +25721,8 @@ namespace AscNet.Test
             AssertEqual(player.PlayerData.Id, currentRankPlayer.PlayerId, "War Zone current personal rank PlayerId");
             AssertEqual(player.PlayerData.Name, currentRankPlayer.Name, "War Zone current personal rank Name");
             AssertEqual(expectedPoint, currentRankPlayer.Score, "War Zone current personal rank Score");
-            AssertEqual(0, currentRankPlayer.CharacterRecords.Count, "War Zone current personal rank character records");
+            AssertEqual(1, currentRankPlayer.CharacterRecords.Count, "War Zone current personal rank character records");
+            AssertEqual(expectedPoint, currentRankPlayer.CharacterRecords[0].Point, "War Zone current personal rank character record point");
             AssertEqual(0L, currentRankResponse.CacheGetRankResponseTime, "War Zone current rank uncached response time");
             AssertEqual(battlefieldConfig.Value<long>("CycleSeconds"),
                 currentRankResponse.EndTime - currentRankResponse.BeginTime, "War Zone current rank cycle window");
@@ -27742,7 +27923,8 @@ namespace AscNet.Test
                 AscNet.Common.Database.Inventory? inventory = null,
                 string sessionId = "equip-put-on-test",
                 bool startClientLoop = true,
-                bool authenticate = true)
+                bool authenticate = true,
+                int receiveTimeout = 5000)
             {
                 listener = new TcpListener(IPAddress.Loopback, port: 0);
                 listener.Start();
@@ -27750,7 +27932,7 @@ namespace AscNet.Test
                 clientSide = new TcpClient(AddressFamily.InterNetwork)
                 {
                     NoDelay = true,
-                    ReceiveTimeout = 5000
+                    ReceiveTimeout = receiveTimeout
                 };
                 clientSide.Connect((IPEndPoint)listener.LocalEndpoint);
 

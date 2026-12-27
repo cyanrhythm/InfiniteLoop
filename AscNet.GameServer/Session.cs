@@ -99,6 +99,7 @@ namespace AscNet.GameServer
 
         public readonly string id;
         public readonly TcpClient client;
+        internal readonly SemaphoreSlim StateGate = new(1, 1);
         // Peer address captured at accept time (the socket is unusable after disconnect); settable so tests can simulate a remote peer.
         internal System.Net.IPAddress? RemoteAddress { get; set; }
         // A non-loopback peer is on someone else's server (FreeNotice.IsHosted); an unknown address counts as hosted.
@@ -430,6 +431,7 @@ namespace AscNet.GameServer
                 {
                     long playerId = auth.Player.PlayerData.Id;
                     GuildDormRoomService.Revoke(playerId);
+                    Handlers.BigWorld.BigWorldP2PHub.OnLeaveHub(this, sendDespawns: false);
                     Handlers.ChatModule.ClearChannelSelection(playerId);
                     Handlers.DlcRoomModule.OnSessionDisconnect(playerId);
                     Handlers.RaceModule.ClearLiveSession(playerId);
@@ -437,6 +439,7 @@ namespace AscNet.GameServer
                 }
                 Server.Instance.Sessions.TryRemove(KeyValuePair.Create(id, this));
                 ReleaseConnectionSlotIfHeld();
+                DiscardDeferredPushes();
                 writer.Close();
             }
         }
@@ -754,6 +757,7 @@ namespace AscNet.GameServer
         private static readonly object BigWorldPacketDumpLock = new();
         private readonly object outboundLock = new();
         private readonly PacketWriter writer;
+        private List<Packet>? deferredPushes;
         private const int PlayerOperationLockStripeCount = 1024;
         private static readonly object[] PlayerOperationLockStripes = Enumerable.Range(0, PlayerOperationLockStripeCount).Select(_ => new object()).ToArray();
         public Task Completion { get; private set; } = Task.CompletedTask;
@@ -1025,6 +1029,14 @@ namespace AscNet.GameServer
             }
         }
 
+        private static bool IsRemoteCapableProfileQuery(string? name) => name is
+            "QueryPlayerDetailRequest"
+            or "QueryPlayerCharacterListRequest"
+            or "QueryPlayerFashionRequest"
+            or "QueryPlayerWeaponFashionRequest"
+            or "QueryPlayerTitleRequest"
+            or "QueryCharacterInfoRequest";
+
         private static bool IsReadOnlyRequest(string? requestName) =>
             requestName is "HeartbeatRequest"
                 or "Ping"
@@ -1186,7 +1198,14 @@ namespace AscNet.GameServer
                     }
                     long levelBeforeHandler = player.PlayerData.Level;
                     int passedStageCountBeforeHandler = CountPassedStages(stage);
-                    requestPacketHandler.Invoke(this, request);
+                    if (IsRemoteCapableProfileQuery(request.Name))
+                        requestPacketHandler.Invoke(this, request);
+                    else
+                    {
+                        StateGate.Wait();
+                        try { requestPacketHandler.Invoke(this, request); }
+                        finally { StateGate.Release(); }
+                    }
                     if (State is SessionState.Authenticated)
                     {
                         if (player.MaintainerAction.ConfigId == 0
@@ -1633,20 +1652,39 @@ namespace AscNet.GameServer
 
         public void SendPush<T>(T push) where T : new()
         {
-            if (push is NotifyItemDataList itemNotify && inventory is not null && itemNotify.ItemDataList is { Count: > 0 })
+            string? region = player?.ClientRegion;
+            if (push is NotifyItemDataList itemNotify)
             {
-                Dictionary<int, List<ItemRecycleData>> batches = inventory.BuildItemRecycleDict(
-                    itemNotify.ItemDataList, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), includeEmptyForDepleted: true);
-                if (batches.Count > 0)
+                if (!string.IsNullOrEmpty(region))
                 {
-                    itemNotify.ItemRecycleDict ??= new();
-                    foreach ((int itemId, List<ItemRecycleData> list) in batches)
-                        itemNotify.ItemRecycleDict.TryAdd(itemId, list);
+                    if (itemNotify.ItemDataList is { Count: > 0 })
+                        itemNotify.ItemDataList = Inventory.FilterClientItems(itemNotify.ItemDataList, region);
+                    if (itemNotify.ItemRecycleDict is { Count: > 0 })
+                    {
+                        foreach (int itemId in itemNotify.ItemRecycleDict.Keys.Where(id => !Inventory.IsValidClientItemTableId(id, region)).ToList())
+                            itemNotify.ItemRecycleDict.Remove(itemId);
+                    }
+                }
+                if (inventory is not null && itemNotify.ItemDataList is { Count: > 0 })
+                {
+                    Dictionary<int, List<ItemRecycleData>> batches = inventory.BuildItemRecycleDict(
+                        itemNotify.ItemDataList, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), includeEmptyForDepleted: true, region: region);
+                    if (batches.Count > 0)
+                    {
+                        itemNotify.ItemRecycleDict ??= new();
+                        foreach ((int itemId, List<ItemRecycleData> list) in batches)
+                            itemNotify.ItemRecycleDict.TryAdd(itemId, list);
+                    }
+                }
+                if (!string.IsNullOrEmpty(region)
+                    && (itemNotify.ItemDataList is null || itemNotify.ItemDataList.Count == 0)
+                    && (itemNotify.ItemRecycleDict is null || itemNotify.ItemRecycleDict.Count == 0))
+                {
+                    return;
                 }
             }
 
             string name = typeof(T).Name;
-            string? region = player?.ClientRegion;
             if (!string.IsNullOrEmpty(region))
                 Game.ClientRegionTables.FilterTasks(region, push!);
 
@@ -1890,8 +1928,15 @@ namespace AscNet.GameServer
             return $"equipCount={equips.Count} minId={minId} maxId={maxId} recycled={recycledCount} templates={templates}";
         }
 
+        /// <summary>
+        /// Sees every typed response before it is sent. Set only on a session that is never connected (the database tool
+        /// runs the game's own request handlers on a player's saved data and reads their result code from here).
+        /// </summary>
+        internal Action<object>? ResponseObserver;
+
         public void SendResponse<T>(T response, int clientSeq = 0) where T : new()
         {
+            ResponseObserver?.Invoke(response!);
             string name = typeof(T).Name;
             byte[] envBuf;
             int envLen;
@@ -1995,7 +2040,142 @@ namespace AscNet.GameServer
         private void Send(Packet packet)
         {
             lock (outboundLock)
-                writer.Enqueue(packet);
+            {
+                if (deferredPushes is not null)
+                    deferredPushes.Add(packet);
+                else
+                    writer.Enqueue(packet);
+            }
+        }
+
+        internal readonly struct DeferredPushScope(Session session, bool isOwner) : IDisposable
+        {
+            public void Flush()
+            {
+                if (isOwner)
+                    session.FlushDeferredPushes();
+            }
+
+            public void Dispose()
+            {
+                if (isOwner)
+                    session.DiscardDeferredPushes();
+            }
+        }
+
+        /// <summary>
+        /// Buffers outbound pushes until <see cref="DeferredPushScope.Flush"/> so NotifyLogin does not
+        /// start the client's 5-second heartbeat timer before a cold login burst finishes building.
+        /// </summary>
+        internal DeferredPushScope BeginDeferringPushes()
+        {
+            lock (outboundLock)
+            {
+                if (deferredPushes is not null)
+                    return new DeferredPushScope(this, isOwner: false);
+                deferredPushes = new List<Packet>(96);
+                return new DeferredPushScope(this, isOwner: true);
+            }
+        }
+
+        private void FlushDeferredPushes()
+        {
+            // Keep each enqueued chunk well below PacketWriter.QueueBudget (4 MiB) so large maxed
+            // accounts drain cleanly without tripping the writer queue cap; never await under outboundLock.
+            const int packetOverhead = 256;
+            const int chunkBudget = PacketCodec.MaxFrameLength / 2;
+
+            while (true)
+            {
+                Task? chunkFence = null;
+                bool hasMore = false;
+                List<Packet>? chunk = null;
+                int enqueued = 0;
+
+                try
+                {
+                    lock (outboundLock)
+                    {
+                        List<Packet>? pending = deferredPushes;
+                        if (pending is null || pending.Count == 0)
+                        {
+                            deferredPushes = null;
+                            return;
+                        }
+
+                        int count = 0;
+                        int bytes = 0;
+                        while (count < pending.Count)
+                        {
+                            int pktBytes = pending[count].EffectiveContentLength + packetOverhead;
+                            if (count > 0 && bytes + pktBytes > chunkBudget)
+                                break;
+                            bytes += pktBytes;
+                            count++;
+                        }
+
+                        hasMore = count < pending.Count;
+                        if (!hasMore)
+                        {
+                            chunk = pending;
+                            deferredPushes = null;
+                        }
+                        else
+                        {
+                            chunk = pending.GetRange(0, count);
+                            pending.RemoveRange(0, count);
+                        }
+
+                        for (int i = 0; i < chunk.Count; i++)
+                        {
+                            bool track = hasMore && i == chunk.Count - 1;
+                            Task? fence = writer.Enqueue(chunk[i], trackCompletion: track);
+                            enqueued = i + 1;
+                            if (track)
+                                chunkFence = fence;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (chunk is not null && enqueued < chunk.Count)
+                    {
+                        for (int i = enqueued; i < chunk.Count; i++)
+                            chunk[i].ReleasePooledContent();
+                    }
+                }
+
+                if (!hasMore)
+                    return;
+
+                if (chunkFence is not null)
+                {
+                    try
+                    {
+                        chunkFence.GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        DiscardDeferredPushes();
+                        return;
+                    }
+                }
+            }
+        }
+
+        internal void DiscardDeferredPushes()
+        {
+            List<Packet>? pending;
+            lock (outboundLock)
+            {
+                pending = deferredPushes;
+                deferredPushes = null;
+            }
+            if (pending is not null)
+            {
+                for (int i = 0; i < pending.Count; i++)
+                    pending[i].ReleasePooledContent();
+            }
         }
 
 
@@ -2050,6 +2230,7 @@ namespace AscNet.GameServer
                 {
                     long playerId = auth.Player.PlayerData.Id;
                     GuildDormRoomService.Revoke(playerId);
+                    Handlers.BigWorld.BigWorldP2PHub.OnLeaveHub(this, sendDespawns: false);
                     Handlers.ChatModule.ClearChannelSelection(playerId);
                     Handlers.DlcRoomModule.OnSessionDisconnect(playerId);
                     Handlers.RaceModule.ClearLiveSession(playerId);
@@ -2065,6 +2246,7 @@ namespace AscNet.GameServer
             finally
             {
                 log.Warn($"{id} disconnected");
+                DiscardDeferredPushes();
                 _ = writer.CompleteAsync();
                 Server.Instance.Sessions.TryRemove(KeyValuePair.Create(id, this));
                 ReleaseConnectionSlotIfHeld();

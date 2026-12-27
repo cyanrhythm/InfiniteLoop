@@ -1,4 +1,6 @@
 ﻿using AscNet.Common;
+using AscNet.Table.V2.share.character;
+using AscNet.Table.V2.share.character.quality;
 using AscNet.Table.V2.share.item;
 using AscNet.Table.V2.share.alarmclock;
 using AscNet.Common.Database;
@@ -97,6 +99,8 @@ namespace AscNet.GameServer.Handlers
         private const uint GuildBureauHallShopId = 4005;
         private const uint GuildMusicBoxShopId = 4006;
         private const uint GuildLegacyProcurementShopId = 9998;
+        private const int ShopManagerShopUnOpen = 20030003;
+        private const int ShopManagerGoodsUnOpen = 20030005;
         private const int GuildGetShopHasNotGuild = 20063226;
         private static readonly Lazy<ClientShop> GuildProcurementShop = new(BuildGuildProcurementShop);
 
@@ -132,9 +136,72 @@ namespace AscNet.GameServer.Handlers
             return shop;
         }
 
+        private static readonly Lazy<Dictionary<int, int>> CharacterInitialQuality = new(() =>
+            TableReaderV2.Parse<CharacterQualityTable>()
+                .GroupBy(row => row.CharacterId)
+                .ToDictionary(group => group.Key, group => group.Min(row => row.Quality)));
+
+        private static readonly Lazy<Dictionary<uint, ClientShop>> ShardPolicyShops = new(BuildShardPolicyShops);
+
+        // AscNet policy (no retail capture for shops 602/603): mirror shop 601's 3:1 exchange ratio
+        // (SellForCount 5 -> 15 material per shard, 350 cap; 2 material per 6★ Memory Shard, unlimited)
+        // from authoritative Item.tsv (ItemType=8, SellForId=35/48) and non-collab Character.tsv rows.
+        private static Dictionary<uint, ClientShop> BuildShardPolicyShops()
+        {
+            HashSet<int> nonCollabShardIds = TableReaderV2.Parse<CharacterTable>()
+                .Where(row => row.ItemId > 0 && (row.LinkageType ?? 0) == 0)
+                .Select(row => row.ItemId)
+                .ToHashSet();
+            List<ItemTable> shardItems = TableReaderV2.Parse<ItemTable>()
+                .Where(item => item.ItemType == 8 && nonCollabShardIds.Contains(item.Id))
+                .OrderBy(item => item.Id)
+                .ToList();
+
+            ClientShop Build(uint shopId, string name, int currencyId, int conditionId)
+            {
+                ClientShop shop = new()
+                {
+                    Id = shopId,
+                    Name = name,
+                    ShowIds = [currencyId],
+                    ConditionIds = [conditionId]
+                };
+                uint idPrefix = shopId * 10000u;
+                shop.GoodsList.Add(new ClientShopGoods
+                {
+                    Id = idPrefix + 29u,
+                    Priority = 5001,
+                    RewardGoods = new ClientShopRewardGoods { RewardType = 1, TemplateId = 29, Count = 1 },
+                    ConsumeList = [new ClientShopConsume { Id = currencyId, Count = 2 }],
+                    BuyTimesLimit = 0
+                });
+                uint index = 1;
+                foreach (ItemTable item in shardItems.Where(row => row.SellForId == currencyId))
+                {
+                    shop.GoodsList.Add(new ClientShopGoods
+                    {
+                        Id = checked(idPrefix + (uint)item.Id),
+                        Priority = 5001u - index,
+                        RewardGoods = new ClientShopRewardGoods { RewardType = 1, TemplateId = (uint)item.Id, Count = 1 },
+                        ConsumeList = [new ClientShopConsume { Id = currencyId, Count = 15 }],
+                        BuyTimesLimit = 350
+                    });
+                    index++;
+                }
+                return shop;
+            }
+
+            return new Dictionary<uint, ClientShop>
+            {
+                [602] = Build(602, "S-Rank Omniframe Shard", 35, 602),
+                [603] = Build(603, "Uniframe Shard", 48, 603)
+            };
+        }
+
         private static ClientShop? ShopCatalog(uint shopId) => IsTheatre6Shop(shopId)
             ? Theatre6Shops.Value[shopId].Catalog
-            : shopId == 9998 ? GuildProcurementShop.Value : RetailShopSnapshot.Value.GetValueOrDefault(shopId);
+            : shopId == 9998 ? GuildProcurementShop.Value
+            : RetailShopSnapshot.Value.GetValueOrDefault(shopId) ?? ShardPolicyShops.Value.GetValueOrDefault(shopId);
 
         private static readonly Lazy<HashSet<uint>> Theatre5ShopIds = new(() =>
             TableReaderV2.Parse<Theatre5TaskShopTable>()
@@ -263,11 +330,11 @@ namespace AscNet.GameServer.Handlers
         {
             GetFixedShopAllInfoRequest request = packet.Deserialize<GetFixedShopAllInfoRequest>();
             uint[] shopIds = (request.IdList ?? []).Distinct().ToArray();
-            (int code, List<ClientShop> clientShopList) = BuildFixedShopList(session, shopIds);
+            (int code, List<ClientShop> clientShopList) = BuildFixedShopList(session, shopIds, omitUnavailable: true);
             session.SendResponse(new GetFixedShopAllInfoResponse
             {
                 Code = code,
-                ShopBaseInfoList = BuildShopBaseInfoList(FreeNotice.RegionOf(session.player), shopIds.ToHashSet()),
+                ShopBaseInfoList = BuildShopBaseInfoList(session, shopIds.ToHashSet()),
                 ShopValidInfos = shopIds.Select(shopId => BuildShopValidInfo(session, shopId)).ToList(),
                 ClientShopList = clientShopList
             }, packet.Id);
@@ -288,7 +355,10 @@ namespace AscNet.GameServer.Handlers
             session.SendResponse(response, packet.Id);
         }
 
-        private static (int Code, List<ClientShop> ClientShopList) BuildFixedShopList(Session session, IReadOnlyCollection<uint> shopIds)
+        private static (int Code, List<ClientShop> ClientShopList) BuildFixedShopList(
+            Session session,
+            IReadOnlyCollection<uint> shopIds,
+            bool omitUnavailable = false)
         {
             List<ClientShop> clientShopList = new();
             int responseCode = 0;
@@ -299,9 +369,11 @@ namespace AscNet.GameServer.Handlers
                 int code = ShopInfoCode(session, shopId);
                 if (code == 0)
                     clientShopList.Add(BuildClientShop(shopId, session.player));
+                else if (omitUnavailable)
+                    continue;
                 // The Memory one-click screen requests the personal guild shop alongside the Material Shop.
-                // The client discards the whole batch on any nonzero code, so a missing membership only omits that shop.
-                else if (shopId == GuildPersonalShopId && code == GuildGetShopHasNotGuild)
+                // The client discards the whole batch on any nonzero code, so a missing membership or unopened level gate only omits that shop.
+                else if (shopId == GuildPersonalShopId && code is GuildGetShopHasNotGuild or ShopManagerShopUnOpen)
                     guildCode = code;
                 else
                     responseCode = code;
@@ -320,7 +392,10 @@ namespace AscNet.GameServer.Handlers
                 Id = shopId,
                 StartTime = checked((int)window.StartTime),
                 EndTime = checked((int)window.EndTime),
-                IsUnShelve = ShopInfoCode(session, shopId) != 0
+                IsUnShelve = ShopInfoCode(session, shopId) != 0,
+                ConditionIds = ShopCatalog(shopId) is { ConditionIds.Count: > 0 } catalog
+                    ? [.. catalog.ConditionIds]
+                    : []
             };
         }
 
@@ -376,9 +451,23 @@ namespace AscNet.GameServer.Handlers
             bool resetChanged = ReconcileManualShopRefresh(session.player, request.ShopId, DateTimeOffset.UtcNow);
             resetChanged |= ReconcileShopResetPeriods(session.player, shop.GoodsList);
             session.player.ShopBuyTimes ??= new();
-            if (shop.ConditionIds.Any(id => !IsShopConditionSatisfied(session, id))
-                || goods.ConditionIds.Any(id => !IsShopConditionSatisfied(session, id))
-                || !TryPreparePurchase(session, goods, request.Count, out RewardGoods rewardGoods)
+            if (!AreShopConditionsSatisfied(session, shop))
+            {
+                response.Code = ShopManagerShopUnOpen;
+                if (resetChanged)
+                    session.player.Save();
+                session.SendResponse(response, packet.Id);
+                return;
+            }
+            if (goods.ConditionIds.Any(id => !IsShopConditionSatisfied(session, id)))
+            {
+                response.Code = ShopManagerGoodsUnOpen;
+                if (resetChanged)
+                    session.player.Save();
+                session.SendResponse(response, packet.Id);
+                return;
+            }
+            if (!TryPreparePurchase(session, goods, request.Count, out RewardGoods rewardGoods)
                 || (shop.BuyTimesLimit > 0
                     && shop.GoodsList.Sum(entry => (long)session.player.ShopBuyTimes.GetValueOrDefault(entry.Id)) + request.Count > shop.BuyTimesLimit))
             {
@@ -410,12 +499,12 @@ namespace AscNet.GameServer.Handlers
         [RequestPacketHandler("GetShopBaseInfoRequest")]
         public static void GetShopBaseInfoRequestHandler(Session session, Packet.Request packet)
         {
-            session.SendResponse(BuildShopBaseInfoResponse(FreeNotice.RegionOf(session.player)), packet.Id);
+            session.SendResponse(BuildShopBaseInfoResponse(session), packet.Id);
         }
 
-        private static GetShopBaseInfoResponse BuildShopBaseInfoResponse(string? region) => new()
+        private static GetShopBaseInfoResponse BuildShopBaseInfoResponse(Session session) => new()
         {
-            ShopBaseInfoList = BuildShopBaseInfoList(region)
+            ShopBaseInfoList = BuildShopBaseInfoList(session)
         };
 
         /// <summary>
@@ -435,8 +524,12 @@ namespace AscNet.GameServer.Handlers
             public static string BaseInfo(string? region, uint shopId, string fallback) => Lookup(region, "baseInfos", shopId, fallback);
         }
 
-        private static List<dynamic> BuildShopBaseInfoList(string? region, HashSet<uint>? filterIds = null)
+        private static bool AreShopConditionsSatisfied(Session session, ClientShop shop) =>
+            shop.ConditionIds.All(id => IsShopConditionSatisfied(session, id));
+
+        private static List<dynamic> BuildShopBaseInfoList(Session session, HashSet<uint>? filterIds = null)
         {
+            string? region = FreeNotice.RegionOf(session.player);
             JObject snapshot = JsonSnapshot.LoadObject(ShopBaseInfoSnapshotPath);
             // Dorm's Type=101 tabs are usable only when their static catalog exists.
             // Metadata alone is not authority to invent furniture offers.
@@ -446,9 +539,18 @@ namespace AscNet.GameServer.Handlers
                     || ShopCatalog(ReadUInt(row, "Id")) is { GoodsList.Count: > 0 });
             if (filterIds is not null)
                 rows = rows.Where(row => filterIds.Contains(ReadUInt(row, "Id")));
+            else
+                rows = rows.Where(row => ShopCatalog(ReadUInt(row, "Id")) is not { } catalog
+                    || AreShopConditionsSatisfied(session, catalog));
             rows = rows.ToList();
             foreach (JObject row in rows)
-                row["Name"] = ShopNames.BaseInfo(region, ReadUInt(row, "Id"), row.Value<string>("Name") ?? string.Empty);
+            {
+                uint shopId = ReadUInt(row, "Id");
+                row["Name"] = ShopNames.BaseInfo(region, shopId, row.Value<string>("Name") ?? string.Empty);
+                row["ConditionIds"] = ShopCatalog(shopId) is { ConditionIds.Count: > 0 } catalog
+                    ? new JArray(catalog.ConditionIds)
+                    : new JArray();
+            }
             return JsonSnapshot.ReadDynamicList(new JArray(rows));
         }
 
@@ -465,6 +567,7 @@ namespace AscNet.GameServer.Handlers
                     || shop.GoodsList.Any(goods => goods.AutoResetClockId != 0)
                     || shop.ConditionIds.Any(id => !Theatre6Module.HasCondition(session.player, id)))
                     return 1;
+                return 0;
             }
             if (IsTheatre5Shop(shopId))
             {
@@ -476,8 +579,16 @@ namespace AscNet.GameServer.Handlers
                     || shop.GoodsList.Any(goods => goods.AutoResetClockId != 0)
                     || shop.ConditionIds.Any(id => !Theatre5Module.IsConditionMet(session, id)))
                     return 1;
+                return 0;
             }
-            return GuildShopInfoCode(session.player, shopId);
+            int guildCode = GuildShopInfoCode(session.player, shopId);
+            if (guildCode != 0)
+                return guildCode;
+            if (!TheatreModule.IsCommonShop(shopId)
+                && ShopCatalog(shopId) is { } catalog
+                && !AreShopConditionsSatisfied(session, catalog))
+                return ShopManagerShopUnOpen;
+            return 0;
         }
 
         private static int GuildShopInfoCode(Player player, uint shopId)
@@ -1032,7 +1143,11 @@ namespace AscNet.GameServer.Handlers
                     10330 => IsGachaRareSoldOut(session.player, condition.Params[0]),
                     11105 => !(session.character.Fashions?.Any(f => f.Id == condition.Params[0]) == true),
                     11107 when condition.Params.Count >= 2 =>
-                        session.character.Characters.Any(c => c.Quality >= condition.Params[1]),
+                        session.character.Characters.Count(c =>
+                            c.Quality >= condition.Params[1]
+                            && (condition.Params.Count < 3
+                                || CharacterInitialQuality.Value.GetValueOrDefault((int)c.Id) >= condition.Params[2]))
+                            >= Math.Max(1, condition.Params[0]),
                     11113 => !(session.character.WeaponFashions?.Any(f => f.Id == condition.Params[0]) == true),
                     11121 => !session.inventory.Items.Any(item => item.Id == condition.Params[0] && item.Count > 0),
                     16100 => (guild ?? GuildModule.FindMembership(session.player.PlayerData.Id)) is { } memberGuild

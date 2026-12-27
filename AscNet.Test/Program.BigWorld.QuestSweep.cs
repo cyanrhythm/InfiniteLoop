@@ -124,8 +124,8 @@ namespace AscNet.Test
                     {
                         0 => System.Text.RegularExpressions.Regex.Matches(row.Formula ?? "", @"\d+").SelectMany(m => Reads(int.Parse(m.Value), seen)),
                         10101001 or 10101005 => [first],
-                        10101002 => questOfStep.TryGetValue(first, out int stepQuest) ? [stepQuest] : [],
-                        10101003 => Objectives.Value.TryGetValue(first, out var objective) ? [objective.QuestId] : [],
+                        10101002 => (p.Count >= 2 && p[0] > 0 ? p[0] : questOfStep.TryGetValue(p.Count >= 2 ? p[1] : first, out int stepQuest) ? stepQuest : 0) is > 0 and int stepQuestId ? [stepQuestId] : [],
+                        10101003 => (p.Count >= 2 && p[0] > 0 ? p[0] : Objectives.Value.TryGetValue(p.Count >= 2 ? p[1] : first, out var objective) ? objective.QuestId : 0) is > 0 and int objectiveQuestId ? [objectiveQuestId] : [],
                         // Any unlocked result of the listed ids: the first invite quest owning one.
                         10101007 => invites.Values.Where(i => i.ResultIds.Any(id => p.Skip(1).Contains(id))).Select(i => i.Id).Order().Take(1),
                         _ => []
@@ -335,6 +335,21 @@ namespace AscNet.Test
                                     throw new InvalidOperationException($"drama {drama}: the team carries AttribsData, the client cannot clone the player NPC");
                                 X("RpcDramaFinishNotify", Pack(drama, 0, new Dictionary<int, int>()));
                                 break;
+                            case "RpcBtObjectiveStartUpComplete":
+                            case "RpcBtObjectiveRecover":
+                            {
+                                var map = MessagePackSerializer.Deserialize<Dictionary<object, object?>>(raw);
+                                int oi = map.TryGetValue("oi", out object? oiVal) && oiVal is not null ? (int)BwInt(oiVal) : 0;
+                                if (BigWorldQuestModule.Objectives.Value.TryGetValue(oi, out var oCfg)
+                                    && !string.IsNullOrEmpty(oCfg.DramaName))
+                                {
+                                    dramasSeen.Add(oCfg.DramaName);
+                                    if (BigWorldModule.BuildNpcList(Session.player).Any(n => n.AttribsData is not null))
+                                        throw new InvalidOperationException($"drama {oCfg.DramaName}: the team carries AttribsData, the client cannot clone the player NPC");
+                                    X("RpcDramaFinishNotify", Pack(oCfg.DramaName, 0, new Dictionary<int, int>()));
+                                }
+                                break;
+                            }
                             case "RpcPlayerSwitchLevelNotify":
                                 X("RpcPlayerEnterLevelComplete", Pack());
                                 X("RpcRLObjectLoadCompleted", Pack());
@@ -745,8 +760,8 @@ namespace AscNet.Test
                             BigWorldQuestRuntime.OnConditionsChanged(Session);
                             sent = true;
                         }
-                        else if (row.Type == 10101008 && p.Count > 1 && p[1] == 1)
-                            sent = Request("BigWorldMarkCustomParamRequest", new BigWorldMarkCustomParamRequest { Id = p[0] }) == 0;
+                        else if (row.Type == 10101008 && (p.Count >= 3 ? p[2] == 1 : p.Count > 1 && p[1] == 1))
+                            sent = Request("BigWorldMarkCustomParamRequest", new BigWorldMarkCustomParamRequest { Id = p.Count >= 3 ? p[1] : p[0] }) == 0;
                         // Minigame state (cafe stage star, street stage cleared) is produced by playing the stage, as the client does.
                         else if (row.Type == 10203001 && p.Count > 1)
                             sent = PlayCafe(p[0], p[1]);

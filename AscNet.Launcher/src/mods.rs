@@ -135,7 +135,9 @@ fn scan(root: &Path) -> Result<Vec<ModInfo>> {
 }
 /// Mods the user can toggle; core mods are always installed and never offered.
 pub fn discover(root: &Path) -> Result<Vec<ModInfo>> {
-    Ok(scan(root)?.into_iter().filter(|m| !m.core).collect())
+    // classic-lobby is an Android JP-only compatibility mod. It is staged by the Android runtime and must not be
+    // offered by the desktop launcher, whose persistent-data layout does not provide its isolated lobby state.
+    Ok(scan(root)?.into_iter().filter(|m| !m.core && m.id != "classic-lobby").collect())
 }
 fn lua_string(value: &str) -> String {
     let mut out = String::from("\"");
@@ -538,7 +540,7 @@ fn apply_stopped(game_dir: &Path, persistent_dir: &Path, mods_root: &Path, confi
     // Core mods are mandatory: other mods depend on them, so a failed core aborts instead of skipping.
     let mut seen = BTreeSet::new();
     let ids: Vec<&String> = all.iter().filter(|m| m.core).map(|m| &m.id)
-        .chain(selected.iter().filter(|id| !all.iter().any(|m| &m.id == *id && m.core)))
+        .chain(selected.iter().filter(|id| *id != "classic-lobby" && !all.iter().any(|m| &m.id == *id && m.core)))
         .filter(|id| seen.insert(*id)).collect();
 
     // Collect mod file lists & stamps once; used both for fingerprint short-circuit and staging.
@@ -853,12 +855,12 @@ mod tests {
             fs::create_dir_all(game.join("PGR_Data"))?;
             fs::write(game.join("PGR_Data/app.info"), b"kurogame\nPGR\n")?;
             fs::create_dir_all(prefix.join("drive_c/users/Public"))?;
-            fs::create_dir_all(prefix.join("drive_c/users/reiserfs"))?;
+            fs::create_dir_all(prefix.join("drive_c/users/player"))?;
             fs::write(&config, b"{\"Client\":{\"Debug\":false}}")?;
             write_mod(&mods, "a-lua", br#"{"name":"Lua"}"#, &[("XA.lua", b"return 2\n"), ("Table/Client/T.tab", b"Id\r\n1\r\n")])?;
             let (company, product) = client_identity(&game)?;
             let data = persistent_in(&Bottle::adopted(prefix.clone()), &company, &product)?;
-            assert_eq!(data, prefix.join("drive_c/users/reiserfs/AppData/LocalLow/kurogame/PGR"));
+            assert_eq!(data, prefix.join("drive_c/users/player/AppData/LocalLow/kurogame/PGR"));
             let report = apply_stopped(&game, &data, &mods, &config, &["a-lua".into()])?;
             assert_eq!(report.applied, ["a-lua"]);
             assert_eq!(fs::read(data.join("Lua/Matrix/XA.lua"))?, b"return 2\n");
@@ -869,12 +871,12 @@ mod tests {
             // A linked profile subfolder is refused.
             let outside = root.join("outside");
             fs::create_dir_all(&outside)?;
-            fs::remove_dir_all(prefix.join("drive_c/users/reiserfs"))?;
-            std::os::unix::fs::symlink(&outside, prefix.join("drive_c/users/reiserfs"))?;
+            fs::remove_dir_all(prefix.join("drive_c/users/player"))?;
+            std::os::unix::fs::symlink(&outside, prefix.join("drive_c/users/player"))?;
             assert!(Bottle::adopted(prefix.clone()).local_low().is_err()); // the only profile is a link: none usable
-            fs::remove_file(prefix.join("drive_c/users/reiserfs"))?;
-            fs::create_dir_all(prefix.join("drive_c/users/reiserfs"))?;
-            std::os::unix::fs::symlink(&outside, prefix.join("drive_c/users/reiserfs/AppData"))?;
+            fs::remove_file(prefix.join("drive_c/users/player"))?;
+            fs::create_dir_all(prefix.join("drive_c/users/player"))?;
+            std::os::unix::fs::symlink(&outside, prefix.join("drive_c/users/player/AppData"))?;
             assert!(apply_stopped(&game, &data, &mods, &config, &["a-lua".into()]).is_err());
             assert!(fs::read_dir(&outside)?.next().is_none());
             Ok(())

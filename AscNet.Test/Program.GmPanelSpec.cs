@@ -13,6 +13,7 @@ namespace AscNet.Test
             ["wz"] = "alias of /warzone (same class, same arguments)",
             ["arenaforge"] = "Mods/arena-forge owns its UI",
             ["af"] = "alias of /arenaforge (Mods/arena-forge owns its UI)",
+            ["p2p"] = "opt-in federated P2P sidecar command (off by default)",
         };
 
         // Id-taking arguments (field label ends in Id/Record/Template/Target) that have no name search, by label key. Everything else needs a lookup kind.
@@ -135,7 +136,18 @@ namespace AscNet.Test
                             }
                             else if (idField && lookup is null && lookupBy is null) Fail($"{fieldWhere}: id argument '{labelKey}' has no lookup kind (add one, or list it in GmPanelPlainIdFields)");
                             else if (!idField && (lookup is not null || lookupBy is not null)) Fail($"{fieldWhere}: lookup on '{labelKey}', which is not an id field");
-                            if (field["hint"] is not null) NeedText((string?)field["hint"], fieldWhere);
+                            if (field["hint"] is not null)
+                            {
+                                string hintKey = (string)field["hint"]!;
+                                NeedText(hintKey, fieldWhere);
+                                if (kind == "number" && text[hintKey]?["en"]?.Value<string>() is string hintEn)
+                                {
+                                    HashSet<string> allowed = (field["allow"] as JArray)?.Select(v => (string)v!).ToHashSet() ?? [];
+                                    foreach (string keyword in new[] { "all", "max" })
+                                        if (Regex.IsMatch(hintEn, $@"\b{keyword}\b", RegexOptions.IgnoreCase) && !allowed.Contains(keyword))
+                                            Fail($"{fieldWhere}: hint '{hintKey}' mentions '{keyword}' but 'allow' does not include it");
+                                }
+                            }
                             string argName = (string)field["arg"]!;
                             if (!arguments.TryGetValue(argName, out ArgumentAttribute? attribute))
                             {

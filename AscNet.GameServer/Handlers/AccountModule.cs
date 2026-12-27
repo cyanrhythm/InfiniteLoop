@@ -376,7 +376,18 @@ namespace AscNet.GameServer.Handlers
                     UtcServerTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
                 }, packet.Id);
 
-                DoLogin(session);
+                try
+                {
+                    DoLogin(session);
+                }
+                catch
+                {
+                    session.DisconnectProtocol(persistState: false);
+                    throw;
+                }
+                P2P.P2PBridge.SyncLocalProfile(session);
+                GuildModule.SyncSessionGuildToP2P(session);
+                RepublishP2PScoresSafe(session);
             }
             finally
             {
@@ -497,12 +508,28 @@ namespace AscNet.GameServer.Handlers
                 session.GuildIdentityReady = true;
                 BossModule.ReconcileReconnect(session);
                 PartnerModule.SyncArchive(session);
+                P2P.P2PBridge.SyncLocalProfile(session);
+                GuildModule.SyncSessionGuildToP2P(session);
+                RepublishP2PScoresSafe(session);
                 TaskModule.SeedTaskSnapshot(session);
                 session.MarkCleanReconnectState();
             }
             finally
             {
                 Monitor.Exit(opLock);
+            }
+        }
+
+        private static void RepublishP2PScoresSafe(Session session)
+        {
+            try
+            {
+                ArenaModule.PublishCurrentScoreIfEligible(session);
+                BossModule.PublishCurrentScoresIfEligible(session);
+            }
+            catch (Exception ex)
+            {
+                session.log.Debug($"Best-effort P2P leaderboard republish skipped: {ex.Message}");
             }
         }
 
@@ -938,14 +965,15 @@ namespace AscNet.GameServer.Handlers
             if (session.inventory.ReconcileBatchItems(now))
                 session.inventory.Save();
             MainUiSkinModule.BackfillFromOwnedBackgrounds(session.player);
-            List<Item> loginItems = Inventory.FilterClientItems(session.inventory.Items);
+            string? clientRegion = session.player.ClientRegion;
+            List<Item> loginItems = Inventory.FilterClientItems(session.inventory.Items, clientRegion);
             List<TimeLimitCtrlConfigList> timeLimitControls = BuildTimeLimitControlConfigList();
             NotifyLogin notifyLogin = new()
             {
                 PlayerData = session.player.PlayerData,
                 TimeLimitCtrlConfigList = timeLimitControls,
                 ItemList = loginItems,
-                ItemRecycleDict = session.inventory.BuildItemRecycleDict(loginItems, now),
+                ItemRecycleDict = session.inventory.BuildItemRecycleDict(loginItems, now, region: clientRegion),
                 CharacterList = session.character.Characters.Select(ToLoginCharacter).ToList(),
                 EquipList = session.character.Equips,
                 // The client computes construct power from these garrisons before any Border Pact request.
@@ -1526,6 +1554,9 @@ namespace AscNet.GameServer.Handlers
         {
             bool requireCheckedSave = false;
             bool mutationsCompleted = false;
+            // Buffer the entire login push stream so NotifyLogin only hits the socket once all
+            // post-login payloads and cold table loads are done (client HeartbeatTimeout is 5s).
+            using Session.DeferredPushScope deferredPushes = session.BeginDeferringPushes();
             try
             {
             using (session.player.BeginDeferredSave())
@@ -1821,6 +1852,7 @@ namespace AscNet.GameServer.Handlers
                 session.player.SaveChecked();
             else
                 session.player.Save();
+            deferredPushes.Flush();
             }
             catch
             {
@@ -1828,6 +1860,72 @@ namespace AscNet.GameServer.Handlers
                 if (!mutationsCompleted)
                     session.player.DiscardDeferredSave();
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// Pre-warms the heaviest login TSV tables on a background thread at server startup so
+        /// the first login on slower disks doesn't stall cold-loading ~150 tables sequentially.
+        /// </summary>
+        internal static void WarmLoginTables(CancellationToken cancellationToken = default)
+        {
+            Action[] warmers =
+            [
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.character.CharacterTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.character.skill.CharacterSkillTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.character.skill.CharacterSkillGroupTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.character.skill.CharacterSkillUpgradeTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.character.skill.CharacterSkillLevelEffectTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.character.quality.CharacterQualityTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.character.grade.CharacterGradeTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.equip.EquipTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.equip.EquipBreakThroughTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.item.ItemTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.fashion.FashionTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.fashion.FashionColorTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.headportrait.HeadPortraitTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.reward.RewardTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.reward.RewardGoodsTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.fuben.StageTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.fight.npc.NpcTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.attrib.AttribTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.attrib.AttribPoolTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.config.ConfigTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.functional.FunctionalOpenTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.activity.ActivityScheduleTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.condition.ConditionTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.draw.DrawServerCatalogTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.draw.DrawServerRuleTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.client.draw.DrawAimProbabilityTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.client.draw.DrawSceneTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.fuben.bosssingle.BossSingleGradeTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.fuben.bosssingle.BossSingleGroupTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.fuben.bosssingle.BossSingleSectionTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.dormitory.furniture.FurnitureTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.dormitory.DormTemplateTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.statussyncfight.quest.DlcQuestObjectiveTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.signin.SignInTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.player.PlayerTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.share.partner.PartnerTable>(),
+                static () => TableReaderV2.Parse<AscNet.Table.V2.client.wheelchairmanual.WheelchairManualTabsTable>(),
+            ];
+            try
+            {
+                Parallel.ForEach(
+                    warmers,
+                    new ParallelOptions
+                    {
+                        CancellationToken = cancellationToken,
+                        MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 4)
+                    },
+                    static warm =>
+                    {
+                        try { warm(); }
+                        catch (Exception ex) { Server.log.Warn($"Login table warmup failed: {ex.GetType().Name}: {ex.Message}"); }
+                    });
+            }
+            catch (OperationCanceledException)
+            {
             }
         }
 
@@ -1840,6 +1938,7 @@ namespace AscNet.GameServer.Handlers
                 ServerText.LoginGreeting(region, session.player.PlayerData.Name, FreeNotice.FreeText(region)), region));
             if (session.IsHosted)
                 loginWorldChat.ChatMessages.Add(ChatModule.MakeLuciaWorldMessage(FreeNotice.HostedText(region), region));
+            loginWorldChat.ChatMessages.AddRange(ChatModule.BuildLoginWorldChatHistory(session));
             return loginWorldChat;
         }
 

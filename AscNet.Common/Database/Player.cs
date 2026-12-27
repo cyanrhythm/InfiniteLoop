@@ -75,6 +75,9 @@ namespace AscNet.Common.Database
 
         [BsonElement("partners")]
         public List<int> Partners { get; set; } = new();
+
+        [BsonElement("is_tainted")]
+        public bool IsTainted { get; set; }
     }
 
     public class BossSingleChallengeHistoryRecordState
@@ -124,6 +127,36 @@ namespace AscNet.Common.Database
     }
 
     [BsonIgnoreExtraElements]
+    public class ArenaAreaLineupRecord
+    {
+        [BsonElement("area_id")]
+        public int AreaId { get; set; }
+
+        [BsonElement("point")]
+        public int Point { get; set; }
+
+        [BsonElement("select_environment")]
+        public int SelectEnvironment { get; set; }
+
+        [BsonElement("character_list")]
+        public List<int> CharacterList { get; set; } = new();
+
+        [BsonElement("head_fashion_ids")]
+        public List<int> HeadFashionIds { get; set; } = new();
+
+        [BsonElement("head_fashion_types")]
+        public List<int> HeadFashionTypes { get; set; } = new();
+
+        [BsonElement("ability_list")]
+        public List<int> AbilityList { get; set; } = new();
+
+        [BsonElement("partner_list")]
+        public List<int> PartnerList { get; set; } = new();
+
+        [BsonElement("quality_list")]
+        public List<int> QualityList { get; set; } = new();
+    }
+
     public class SimulatedBattlefieldState
     {
         [BsonElement("arena_joined")]
@@ -145,6 +178,9 @@ namespace AscNet.Common.Database
         // /warzone zone|set: AreaStage id forced into the active zone list; 0 = automatic weekly selection.
         [BsonElement("arena_zone_override_area_id")]
         public int ArenaZoneOverrideAreaId { get; set; }
+
+        [BsonElement("arena_tainted_activity_no")]
+        public int ArenaTaintedActivityNo { get; set; }
 
         [BsonElement("arena_join_activity")]
         public int ArenaJoinActivity { get; set; }
@@ -169,6 +205,10 @@ namespace AscNet.Common.Database
         [BsonDictionaryOptions(DictionaryRepresentation.ArrayOfDocuments)]
         public Dictionary<string, Dictionary<string, List<int>>> ArenaAreaStageBestRecords { get; set; } = new();
 
+        [BsonElement("arena_area_lineups")]
+        [BsonDictionaryOptions(DictionaryRepresentation.ArrayOfDocuments)]
+        public Dictionary<int, ArenaAreaLineupRecord> ArenaAreaLineups { get; set; } = new();
+
         [BsonElement("arena_distribute_max_points")]
         [BsonDictionaryOptions(DictionaryRepresentation.ArrayOfDocuments)]
         public Dictionary<int, int> ArenaDistributeMaxPoints { get; set; } = new();
@@ -184,6 +224,12 @@ namespace AscNet.Common.Database
 
         [BsonElement("boss_rank_platform")]
         public int BossRankPlatform { get; set; }
+
+        [BsonElement("boss_normal_tainted_activity_no")]
+        public int BossNormalTaintedActivityNo { get; set; }
+
+        [BsonElement("boss_challenge_tainted_activity_no")]
+        public int BossChallengeTaintedActivityNo { get; set; }
 
         [BsonElement("boss_old_level_type")]
         public int BossOldLevelType { get; set; }
@@ -816,6 +862,8 @@ namespace AscNet.Common.Database
 
         private void SaveImmediate()
         {
+            if (DryRun.Active)
+                return;
             ReplaceOneResult result = collection.ReplaceOne(Builders<Player>.Filter.Eq(x => x.Id, Id), this);
             // Only clear dirty/retry flags once the write is acknowledged and matched the document.
             if (result.IsAcknowledged && result.MatchedCount > 0)
@@ -828,6 +876,8 @@ namespace AscNet.Common.Database
 
         public void SaveChecked()
         {
+            if (DryRun.Active)
+                return;
             ReplaceOneResult result = collection.ReplaceOne(
                 Builders<Player>.Filter.Eq(x => x.Id, Id),
                 this);

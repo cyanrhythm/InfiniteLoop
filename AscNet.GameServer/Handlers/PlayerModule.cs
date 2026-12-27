@@ -359,6 +359,7 @@ namespace AscNet.GameServer.Handlers
             session.player.PlayerData.Name = name;
             session.player.PlayerData.ChangeNameTime = DateTimeOffset.Now.ToUnixTimeSeconds();
             session.player.Save();
+            P2P.P2PBridge.SyncLocalProfile(session);
 
             NotifyPlayerName notifyPlayerName = new() { Name = session.player.PlayerData.Name };
             session.SendPush(notifyPlayerName);
@@ -371,6 +372,7 @@ namespace AscNet.GameServer.Handlers
             ChangePlayerSignRequest request = packet.Deserialize<ChangePlayerSignRequest>();
             session.player.PlayerData.Sign = request.Msg ?? string.Empty;
             session.player.Save();
+            P2P.P2PBridge.SyncLocalProfile(session);
 
             session.SendResponse(new ChangePlayerSignResponse(), packet.Id);
         }
@@ -390,6 +392,7 @@ namespace AscNet.GameServer.Handlers
             {
                 session.player.PlayerData.CurrHeadPortraitId = request.Id;
                 session.player.Save();
+                P2P.P2PBridge.SyncLocalProfile(session);
             }
             session.SendResponse(new SetHeadPortraitResponse(), packet.Id);
         }
@@ -409,6 +412,7 @@ namespace AscNet.GameServer.Handlers
             {
                 session.player.PlayerData.CurrHeadFrameId = request.Id;
                 session.player.Save();
+                P2P.P2PBridge.SyncLocalProfile(session);
             }
             session.SendResponse(new SetHeadFrameResponse(), packet.Id);
         }
@@ -554,6 +558,7 @@ namespace AscNet.GameServer.Handlers
             SetCurrentMedalRequest request = packet.Deserialize<SetCurrentMedalRequest>();
             session.player.PlayerData.CurrMedalId = request.Id;
             session.player.Save();
+            P2P.P2PBridge.SyncLocalProfile(session);
             session.SendPush(new NotifyPlayerCurrMedalId
             {
                 CurrMedalId = session.player.PlayerData.CurrMedalId
@@ -586,12 +591,24 @@ namespace AscNet.GameServer.Handlers
                 if (!emittedPlayerIds.Add(id))
                     continue;
 
+                if (P2P.P2PBridge.IsSyntheticPeerUid(id))
+                {
+                    if (P2P.P2PBridge.TryGetRemotePlayerInfo(id, out var remoteOnly))
+                    {
+                        P2P.P2PBridge.RequestPeerProfileRefresh(id);
+                        response.PlayerInfoList.Add(remoteOnly);
+                    }
+                    continue;
+                }
+
                 Player? player = (long)id == session.player.PlayerData.Id
                     ? session.player
                     : Server.Instance.SessionFromUID(id)?.player ?? Player.TryFromPlayerId(id);
 
-                if (player is null) continue;
-                response.PlayerInfoList.Add(ToPlayerInfo(player));
+                if (player is not null)
+                    response.PlayerInfoList.Add(ToPlayerInfo(player));
+                else if (P2P.P2PBridge.TryGetRemotePlayerInfo(id, out var remoteInfo))
+                    response.PlayerInfoList.Add(remoteInfo);
             }
 
             session.SendResponse(response, packet.Id);

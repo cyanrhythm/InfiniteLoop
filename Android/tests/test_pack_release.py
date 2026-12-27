@@ -12,7 +12,7 @@ class ReleasePackagingTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         path = 'Android/launcher/app/build.gradle.kts'
         gradle = (root / path).read_text(encoding='utf-8')
-        version_pattern = r'\d{1,6}(?:\.\d{1,6}){1,3}'
+        version_pattern = r'(?:[A-Za-z]{1,16})?\d{1,6}(?:\.\d{1,6}){0,3}(?:-\d{1,6}|-[A-Za-z]{1,16}(?:[.-]?\d{1,6})?)?'
         name = re.search(rf'(?m)^\s*versionName = "({version_pattern})"$', gradle).group(1)
         code_pattern = r'(?m)^\s*versionCode = (\d+)$'
         code = int(re.search(code_pattern, gradle).group(1))
@@ -22,8 +22,11 @@ class ReleasePackagingTest(unittest.TestCase):
             return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
 
         def version(value):
-            parts = tuple(map(int, value.split('.')))
-            return parts + (0,) * (4 - len(parts))
+            match = re.fullmatch(r'([A-Za-z]{1,16})?(\d{1,6}(?:\.\d{1,6}){0,3})(?:-(\d{1,6})|-([A-Za-z]{1,16})(?:[.-]?(\d{1,6}))?)?', value)
+            prefix, base, revision, suffix, sequence = match.groups()
+            parts = tuple(map(int, (base + ('.' + revision if revision else '')).split('.')))
+            label = suffix or prefix
+            return parts + (0,) * (5 - len(parts)) + (not bool(label), (label or '').lower(), int(sequence or 0))
 
         tags = git('tag', '--merged', 'HEAD', '--list', 'android-v*').splitlines()
         releases = [tag for tag in tags if re.fullmatch('android-v' + version_pattern, tag)]
@@ -98,12 +101,14 @@ class ReleasePackagingTest(unittest.TestCase):
             self.assertIn(step, pack)
         self.assertIn('6e273ab0e991c4e79bc8b1bbb9b9dd739ccac1a8712a541a214078886b7b790f', pack)
         self.assertIn('1953c1fd9708904f8fc1f67774843b4cc3d03e5f2a578ff4d654d0625456bc28', pack)
-        for text in ('runs-on: ubuntu-24.04-arm', 'aarch64-unknown-linux-musl', 'wheelhouse.py native', 'debbundle.py build', 'docker run --rm --network none',
-                     'needs: [check, arm-runtime, python-tests]', 'name: android-runtime'):
+        for text in ('runs-on: ubuntu-24.04-arm', 'Android/ci/build-runtime.sh', 'name: android-runtime'):
             self.assertIn(text, workflow)
+        runtime = (android / 'ci/build-runtime.sh').read_text(encoding='utf-8')
+        for text in ('aarch64-unknown-linux-musl', 'wheelhouse.py native', 'debbundle.py build', 'docker run --rm --network none'):
+            self.assertIn(text, runtime)
         tracked = subprocess.run(['git', 'ls-files', 'Android/runtime'], cwd=android.parent,
                                  capture_output=True, text=True, encoding='utf-8').stdout
-        for name in ('moddetect-aarch64', 'rish_shizuku.dex', '.whl', 'runtime/debs', 'requirements.lock'):
+        for name in ('moddetect-aarch64', 'ascnet-p2p-aarch64', 'rish_shizuku.dex', '.whl', 'runtime/debs', 'requirements.lock'):
             self.assertNotIn(name, tracked)
 
     def test_missing_signing_configuration_fails_before_build(self):
@@ -140,9 +145,10 @@ class ReleasePackagingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(os.path.realpath(temporary))
             package = root / 'package'
-            files = {'setup.sh': b'setup', 'server-arm64.tar.gz': b'server', 'runtime/modctl.py': b'modctl',
+            files = {'setup.sh': b'setup', 'server-arm64.tar.gz': b'server', 'runtime/modctl.py': b'modctl', 'runtime/outbound_proxy.py': b'proxy',
                      'runtime/debs/Packages': b'packages', 'runtime/debs/a.deb': b'deb',
-                     'runtime/wheels/one.whl': b'wheel', 'runtime/requirements.lock': b'lock', 'SHA256SUMS': b'sums'}
+                     'runtime/wheels/one.whl': b'wheel', 'runtime/requirements.lock': b'lock', 'SHA256SUMS': b'sums',
+                     'Infinite-Loop.apk': b'apk'}
             for name, body in files.items():
                 path = package / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -175,9 +181,13 @@ class ReleasePackagingTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             with zipfile.ZipFile(root / 'first' / 'Infinite-Loop-Server.zip') as archive:
                 server = set(archive.namelist())
+            with zipfile.ZipFile(root / 'first' / 'Infinite-Loop-Setup.zip') as archive:
+                setup = set(archive.namelist())
             with zipfile.ZipFile(root / 'first' / 'Infinite-Loop-Runtime.zip') as archive:
                 runtime = set(archive.namelist())
-            self.assertEqual({'setup.sh', 'server-arm64.tar.gz', 'runtime/modctl.py'}, server)
+            # The phone already has the app: it is not downloaded again with every server update.
+            self.assertEqual({'setup.sh', 'server-arm64.tar.gz', 'runtime/modctl.py', 'runtime/outbound_proxy.py'}, server)
+            self.assertEqual({'setup.sh', 'runtime/modctl.py', 'runtime/outbound_proxy.py'}, setup)
             self.assertEqual({'runtime/debs/Packages', 'runtime/debs/a.deb', 'runtime/wheels/one.whl', 'runtime/requirements.lock'}, runtime)
             identifier = (root / 'first' / 'Infinite-Loop-Runtime.id').read_text(encoding='utf-8')
             self.assertRegex(identifier, r'^[0-9a-f]{64}\n$')

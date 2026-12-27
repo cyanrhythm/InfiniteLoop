@@ -71,18 +71,33 @@ namespace AscNet.GameServer.Handlers.BigWorld
                 // Main-game XConditionManager types used by BigWorldCondition rows.
                 case 10101:
                     return player.PlayerData.Level >= P(0);
+                case 10117:
+                    return SessionExtensions.IsHonorLevelOpen(player) && Math.Max(1, player.PlayerData.HonorLevel) >= P(0);
+                case 10105:
+                    return P(0) > 0 && (BigWorldMainlineModule.HasPassedStage(player, P(0))
+                        || (Stage.FromUid(player.PlayerData.Id).Stages.TryGetValue((uint)P(0), out var st) && st.Passed));
+                case 23104:
+                    return BigWorldMainlineModule.HasCompletedChallengeTask(player, P(0), P(1), P(2));
                 case 10187:
                     return (P(0) == 1) == (player.PlayerData.GuideData?.Contains(P(1)) ?? false);
                 // XBigWorldQuestConstAgency ConditionCheck* handlers.
                 case 10101001:
                     return QuestFinished(state, P(0));
                 case 10101002:
-                    return StepFinished(state, P(0));
+                {
+                    int stepId = p.Count >= 2 ? P(1) : P(0);
+                    int stepQuestId = p.Count >= 2 && P(0) > 0 ? P(0) : QuestIdByStepId.Value.GetValueOrDefault(stepId);
+                    return StepFinished(state, stepQuestId, stepId);
+                }
                 case 10101003:
-                    return QuestIdByObjectiveId.Value.TryGetValue(P(0), out int objectiveQuestId)
+                {
+                    int objectiveId = p.Count >= 2 ? P(1) : P(0);
+                    int objectiveQuestId = p.Count >= 2 && P(0) > 0 ? P(0) : QuestIdByObjectiveId.Value.GetValueOrDefault(objectiveId);
+                    return objectiveId > 0 && objectiveQuestId > 0
                         && (QuestFinished(state, objectiveQuestId)
                             || state.QuestData.ActiveQuests.TryGetValue(objectiveQuestId, out var objectiveQuest)
-                                && objectiveQuest.DynamicData?.FinishedObjectiveIds.Contains(P(0)) == true);
+                                && objectiveQuest.DynamicData?.FinishedObjectiveIds.Contains(objectiveId) == true);
+                }
                 case 10101005:
                     return !QuestFinished(state, P(0))
                         && (QuestState(state, P(0)) is QuestStateInProgress or QuestStateReady
@@ -97,7 +112,11 @@ namespace AscNet.GameServer.Handlers.BigWorld
                     return P(0) > 0 && state.EnteredLevelIds.Contains(P(0)) == (P(1) == 1);
                 // XBigWorldAgency:CheckParamMarkedCondition (invalid param id passes, as on the client).
                 case 10101008:
-                    return P(0) <= 0 || state.CustomParamMarkData.Contains(P(0)) == (P(1) == 1);
+                {
+                    int paramId = p.Count >= 3 ? P(1) : P(0);
+                    bool expected = (p.Count >= 3 ? P(2) : P(1)) == 1;
+                    return paramId <= 0 || state.CustomParamMarkData.Contains(paramId) == expected;
+                }
                 default:
                     // 10101006 (quest map pin) is derived from client-side pin data; slice types unregistered.
                     Unsupported($"type {row.Type} (condition {conditionId})");
@@ -111,9 +130,9 @@ namespace AscNet.GameServer.Handlers.BigWorld
         private static bool QuestFinished(BigWorldPlayerState state, int questId) =>
             questId > 0 && (state.QuestData.FinishedQuests.Contains(questId) || QuestState(state, questId) == QuestStateFinished);
 
-        private static bool StepFinished(BigWorldPlayerState state, int stepId)
+        private static bool StepFinished(BigWorldPlayerState state, int questId, int stepId)
         {
-            if (!QuestIdByStepId.Value.TryGetValue(stepId, out int questId))
+            if (questId <= 0 || stepId <= 0)
                 return false;
             if (QuestFinished(state, questId))
                 return true;

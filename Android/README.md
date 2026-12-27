@@ -8,13 +8,15 @@ The server runs inside [Termux](https://f-droid.org/packages/com.termux/). Clien
 
 Install `Infinite-Loop.apk` and open it. The big button at the top always shows the one thing to do next:
 
-1. **Install Termux** downloads Termux and opens the Android installer. The first time, Android asks you to allow installs from Infinite Loop. Tap Install and come back.
-2. **Allow Termux control** asks for the permission that lets this app run commands in Termux.
-3. **Copy command and open Termux** copies one short line and opens Termux. Wait for the `$` prompt, long-press, Paste, press Enter, and tap Allow if Android asks for storage access. Termux refuses commands from other apps until this is done, and an app cannot do it for you.
-4. **I pasted it — continue** (later **Install server**) downloads the server from this app's release, checks it and installs it. This takes a few minutes.
-5. **PLAY** starts the server and the relay and opens the game. The relay redirects the game's traffic through Android's VPN service, so Android asks you once to allow a VPN connection. Tap it again while it is working to cancel.
+1. **Install Termux** downloads Termux and opens the Android installer. The first time, Android asks you to allow installs from Infinite Loop; turn the switch on and come back, and the download continues by itself. Tap Install and come back.
+2. **Allow Termux control** asks for the permission that lets this app run commands in Termux. Right after a Termux install the app started, the question opens by itself.
+3. **Copy command and open Termux** copies one short line and opens Termux. The first time, Termux needs about a minute before it shows the `$` prompt; then long-press, Paste, press Enter, and tap Allow if Android asks for storage access. Termux refuses commands from other apps until this is done, and an app cannot do it for you.
+4. Coming back to the app, it checks that the command ran and installs the server by itself; **I pasted it — continue** (later **Install server**) is the fallback. Before the first server install, Android asks to let Termux and Infinite Loop run in the background (if restricted). Allow both to reduce background interruptions; setup continues even if you decline. It downloads the server from this app's release, checks it and installs it. This takes a few minutes.
+5. **PLAY** starts the server and the relay and opens the game, in one tap. The relay redirects the game's traffic through Android's VPN service, so Android asks you once to allow a VPN connection. Tap it again while it is working to cancel. Without the game installed, the button is **Get the game** (on the setup screen **Download the game**) and opens the official download page for your region.
 
-The region is chosen from the game build installed on the phone. The list below the big button changes it.
+   To play without opening the app first, long-press its icon and pick **PLAY**, or add the **PLAY** tile to Quick Settings.
+
+The region is chosen from the game build installed on the phone, and follows a game of another region installed later if the chosen region has none. The list below the big button changes it.
 
 ## Install by hand
 
@@ -27,11 +29,11 @@ Use this when the app cannot reach Termux. Everything runs in Termux; no app is 
    pkg install -y curl unzip
    ```
 
-2. Download the release archive and its checksums. Replace `1.0.6` with the version you want:
+2. Download the release archive and its checksums. Replace `1.1.1` with the version you want:
 
    ```sh
    cd ~
-   base=https://github.com/reiserFSs/InfiniteLoop/releases/download/android-v1.0.6
+   base=https://github.com/reiserFSs/InfiniteLoop/releases/download/android-v1.1.1
    curl -fLO "$base/Infinite-Loop-Android.zip"
    curl -fLO "$base/SHA256SUMS"
    ```
@@ -63,14 +65,26 @@ Running step 4 again updates the server. It keeps the database and your own mods
 
 ## Client mods
 
-Stop the game, keep the server and the relay running, switch **GM Menu** and/or **Lua Mods** on or off, and tap **Apply Mods**. Turning both off restores the original game files. Restart the game afterwards.
+Stop the game, keep the server and the relay running, switch each MOD on or off, and tap **Apply Mods**. Turning every MOD off restores the original game files. Restart the game afterwards. Put your own MODs in Termux's `~/.local/share/infinite-loop/Mods` folder, one folder with a `mod.json` per MOD.
 
 Mods need Shizuku to be installed and running. The app shows **Install Shizuku** when it is missing. The server also sends the game its debug setting every time it starts; without it the game ignores the mods.
 
 By hand, with the server and the relay running (use the package name of your region's client):
 
 ```sh
-bash ~/.local/share/infinite-loop/setup.sh mod-apply <package> <gm:0|1> <lua:0|1>
+bash ~/.local/share/infinite-loop/setup.sh mod-list                      # the MODs you can choose
+bash ~/.local/share/infinite-loop/setup.sh mod-apply <package> mods gm-menu,arena-forge
+bash ~/.local/share/infinite-loop/setup.sh mod-apply <package> mods -    # restore the original game
+```
+
+## Online play
+
+Turn it on in **Settings › Online play**, then tap **PLAY**. To add a friend, exchange friend codes on the same screen.
+The rolling server update includes the online-play program. Existing installations need a runtime release containing this support before server-only updates can replace it.
+
+```sh
+INFINITE_LOOP_ONLINE=1 bash ~/.local/share/infinite-loop/setup.sh start   # start with online play
+bash ~/.local/share/infinite-loop/setup.sh offline                        # disconnect, the server keeps running
 ```
 
 ## Accounts
@@ -79,31 +93,6 @@ bash ~/.local/share/infinite-loop/setup.sh mod-apply <package> <gm:0|1> <lua:0|1
 
 ## Updates
 
-**App.** The app checks GitHub Releases each time it is opened. When a newer version exists, a banner appears and **Download and install** fetches the APK, verifies its SHA-256 and opens the Android installer. A release counts when its tag is `android-v<versionName>` (for example `android-v1.0.6`), it is not a draft or pre-release, and it has `Infinite-Loop.apk` and `SHA256SUMS` attached. `versionName` must increase. The APK must be signed with the same key as the installed app, otherwise Android refuses it and you must uninstall first. The repository to read is `updateRepository` in `Android/launcher/gradle.properties` (override with `-PupdateRepository=owner/name`).
+**App.** The app checks GitHub Releases for updates. Enable **Receive prerelease updates** on the update screen to include prereleases.
 
-**Server.** After the app is updated, **Update server** appears when the installed server is older than the app. It downloads `Infinite-Loop-Android.zip` from the release `android-v<app version>`, checks it against that release's `SHA256SUMS`, and runs `setup.sh install` from it, the same as the manual steps above. The database and custom mods are kept, and the server restarts. Termux needs internet access, and the release must have both files attached.
-
-## Logs
-
-**Export Logs** saves one text file with the app's recent events and these logs, when they exist:
-
-- the server log (`start-cradle.log`), kept after a normal stop too
-- the relay log (`relay.log`) and the MongoDB log (`mongodb.log`)
-- the game's logcat (`client.log`), collected through Shizuku when you tap Export Logs. Export right after the problem, because Android keeps only recent lines.
-
-The first time, the app asks you to pick `Download/InfiniteLoop`, where the server writes its logs. By hand, find the same files in that folder, or run `bash ~/.local/share/infinite-loop/setup.sh client-log <package>` to write `client.log`.
-
-## Publishing a release
-
-Releases are built by the **Android release** workflow, which signs the APK, tags the release `android-v<version>` and attaches `Infinite-Loop.apk`, `SHA256SUMS` and `Infinite-Loop-Android.zip`. The app's updater only offers releases with that tag and those assets.
-
-1. Once, add these repository secrets: `ASCNET_KEYSTORE_BASE64` (the release keystore on one line: `base64 -w0 release.jks`, or `[Convert]::ToBase64String([IO.File]::ReadAllBytes("release.jks"))`), `ASCNET_KEYSTORE_PASSWORD`, `ASCNET_KEY_ALIAS` and `ASCNET_KEY_PASSWORD`. Use the same keystore as earlier releases, otherwise Android refuses to update installed copies.
-2. Raise `versionName` and `versionCode` in `launcher/app/build.gradle.kts`, commit, and push or merge to `master`. The workflow triggers automatically on push to `master` whenever `android-v<versionName>` does not exist yet (otherwise it skips cleanly), or it can be triggered manually from the Actions tab (*Run workflow*).
-
-The built app updates from the repository that publishes it, so a fork or upstream needs no change to `gradle.properties`.
-
-## Build
-
-Prepare the ARM64 runtime dependencies using the steps in `.github/workflows/android-release.yml`. On Linux ARM64 with Python 3.12, build the static mod detector, build and check the wheelhouse, and build the signed-index Ubuntu/MongoDB DEB set. Copy the detector, `wheels/`, `requirements.lock`, and `debs/` into `Android/runtime/`.
-
-On Windows, install the .NET SDK, Android SDK 35, JDK 17+, and PowerShell. Set `ASCNET_KEYSTORE`, `ASCNET_KEYSTORE_PASSWORD`, `ASCNET_KEY_ALIAS`, and `ASCNET_KEY_PASSWORD` in the environment. Run `pwsh Android/pack.ps1 -OutputDirectory <empty-directory>`. The output contains a signed release APK, ZIP, and SHA-256 manifest. Keep the signing key private.
+**Server.** **Update server** installs the newer server while keeping the database and custom mods.

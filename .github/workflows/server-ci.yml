@@ -92,6 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           for sw in \
+            --dbtool-only \
             --security-validation-only \
             --public-hosting-only \
             --hot-path-perf-only \
@@ -102,6 +103,7 @@ jobs:
             --guild-core-compat-only \
             --login-account-compat-only \
             --android-compat-only \
+            --p2p-bridge-only \
             --structural-invariants-only; do
             echo "::group::AscNet.Test $sw"
             dotnet AscNet.Test.dll "$sw"

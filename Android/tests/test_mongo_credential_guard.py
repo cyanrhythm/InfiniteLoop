@@ -5,11 +5,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from setup_snippets import POLL_PORTS_BY_LISTENING, diagnostics
+
 
 class MongoCredentialRecoveryTests(unittest.TestCase):
     def run_database(self, root, fail_bootstrap=False, crash_bootstrap=False):
         setup = (Path(__file__).parents[1] / 'setup.sh').read_text()
-        function = re.search(r'(?ms)^start_database\(\) \{\n.*?^\}', setup).group()
+        function = "\n".join(re.search(r'(?ms)^' + name + r'\(\) \{\n.*?^\}', setup).group()
+                             for name in ('start_database', 'wait_listening', 'nap'))
         env = os.environ | {'FAIL_BOOTSTRAP': '1' if fail_bootstrap else '0',
                             'CRASH_BOOTSTRAP': '1' if crash_bootstrap else '0'}
         script = f'''set -e
@@ -17,10 +20,11 @@ app={str(root / 'app')!r}
 base={str(root / 'base')!r}
 control={str(root / 'control')!r}
 logs={str(root / 'logs')!r}
+{diagnostics(setup)}
 phase() {{ :; }}
 die() {{ exit 44; }}
 listening() {{ return 0; }}
-process_alive() {{ kill -0 "$1" 2>/dev/null; }}
+{POLL_PORTS_BY_LISTENING}process_alive() {{ kill -0 "$1" 2>/dev/null; }}
 wait_until_stopped() {{ wait "$1" 2>/dev/null || true; }}
 service_exited() {{ exit 45; }}
 trap '[[ -z ${{db_pid:-}} ]] || kill "$db_pid" 2>/dev/null || true' EXIT

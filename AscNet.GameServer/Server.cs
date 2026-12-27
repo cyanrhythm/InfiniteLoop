@@ -24,8 +24,11 @@ namespace AscNet.GameServer
         private long suppressedRejections;
         private volatile bool isListening;
         private volatile bool isStopping;
+        private int loginTablesWarmupStarted;
+        private CancellationTokenSource? warmupCts;
 
         public static Server Instance => _instance.Value;
+        internal static bool IsInstanceCreated => _instance.IsValueCreated;
 
         public bool IsListening => isListening;
 
@@ -155,8 +158,21 @@ namespace AscNet.GameServer
                         () => TableReaderV2.Parse<TaskTable>());
                     listener.Start();
                     GuildDormRoomService.Start();
+                    P2P.P2PBridge.StartIfEnabled();
                     isListening = true;
                     log.Info($"{nameof(GameServer)} started and listening on port {Common.Common.config.GameServer.Port}");
+                    if (Interlocked.Exchange(ref loginTablesWarmupStarted, 1) == 0)
+                    {
+                        CancellationTokenSource cts = new();
+                        warmupCts = cts;
+                        CancellationToken token = cts.Token;
+                        new Thread(() => Handlers.AccountModule.WarmLoginTables(token))
+                        {
+                            IsBackground = true,
+                            Priority = ThreadPriority.BelowNormal,
+                            Name = "LoginTableWarmup"
+                        }.Start();
+                    }
 
                     while (!isStopping)
                     {
@@ -200,7 +216,15 @@ namespace AscNet.GameServer
                         {
                             session = new Session(id, tcpClient, remoteAddress);
                             session.MarkConnectionSlotAcquired();
-                            if (!isStopping && Sessions.TryAdd(id, session))
+                            // Added first, then checked: the database tool closes the game before it counts sessions, so either it
+                            // sees this session and refuses its write, or this check sees the write and the session is removed.
+                            bool admitted = !isStopping && Sessions.TryAdd(id, session);
+                            if (admitted && global::AscNet.Common.Database.Transfer.DbMaintenance.BlocksGame)
+                            {
+                                Sessions.TryRemove(KeyValuePair.Create(id, session));
+                                admitted = false;
+                            }
+                            if (admitted)
                             {
                                 session.Start();
                             }
@@ -243,6 +267,8 @@ namespace AscNet.GameServer
         {
             isStopping = true;
             isListening = false;
+            try { Interlocked.Exchange(ref warmupCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
+            P2P.P2PBridge.Stop();
             GuildDormRoomService.Stop();
             try
             {

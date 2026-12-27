@@ -5,6 +5,7 @@ using AscNet.Common.MsgPack;
 using AscNet.Common.Util;
 using AscNet.GameServer.Game;
 using AscNet.GameServer.Handlers;
+using AscNet.GameServer.P2P;
 using AscNet.Table.V2.share.guilddorm;
 using AscNet.Table.V2.client.miniactivity.musicgame.musiccreation.instrumentsimulator;
 using MessagePack;
@@ -60,14 +61,22 @@ public static class GuildDormRoomWorld
     private sealed class RoomState
     {
         public required GuildDormRoomData Data;
+        public string GuildKey = string.Empty;
         public readonly Dictionary<long, Presence> Players = new();
+        public readonly Dictionary<long, (GuildDormPlayerData Data, long LastSeen)> RemotePlayers = new();
         public readonly Dictionary<int, GuildDormFurnitureData> Furniture = new();
         public readonly Dictionary<int, Npc> Npcs = new();
         public int ControlId;
         public long ControlPeriod;
         public long NextRefresh;
+        public long NextP2PSync;
         public bool Reloading;
     }
+
+    // A remote player leaves the room when nothing comes from them for this long, so one who stands still is sent again
+    // well before that.
+    private const long RemotePlayerTimeoutMs = 90_000;
+    private const long P2PSyncIntervalMs = 30_000;
 
     // ponytail: one transient-world gate; partition by room if room traffic becomes material.
     // Never acquire a guild/player/database lock while holding this gate.
@@ -95,12 +104,16 @@ public static class GuildDormRoomWorld
         GuildDormRoomThemeTable theme = GuildDormModule.Theme(guild, connection.RoomId);
         int characterId = connection.Actor.player.GuildState.Dorm.CurrentCharacterId;
         Require(OwnsRole(connection.Actor, characterId), 20173004);
+        int joinedTheme;
+        int joinedChannel;
+        string joinedGuildKey;
+        GuildDormRoomData snapshot;
         lock (Gate)
         {
             Require(GuildDormRoomService.IsCurrent(connection), 20173010);
             if (!Rooms.TryGetValue(Key(connection), out RoomState? room) || room.Reloading)
             {
-                RoomState initialized = new() { Data = metadata };
+                RoomState initialized = new() { Data = metadata, GuildKey = GuildModule.GetP2PGuildKey(guild) };
                 foreach (GuildDormDefaultFurnitureTable row in Rows<GuildDormDefaultFurnitureTable>().Where(row => row.ThemeId == theme.Id))
                 {
                     Require(Rows<GuildDormFurnitureTable>().Any(item => item.Id == row.FurnitureId), 20173006);
@@ -109,6 +122,10 @@ public static class GuildDormRoomWorld
                 }
                 RefreshNpcs(initialized, theme, DateTimeOffset.UtcNow, false);
                 Rooms[Key(connection)] = room = initialized;
+            }
+            else if (string.IsNullOrEmpty(room.GuildKey))
+            {
+                room.GuildKey = GuildModule.GetP2PGuildKey(guild);
             }
             Require(room.Data.ThemeId == theme.Id, 20173020);
             if (room.Players.TryGetValue(connection.PlayerId, out Presence? old)) Release(room, old);
@@ -123,23 +140,39 @@ public static class GuildDormRoomWorld
                 }
             };
             timer ??= new Timer(Tick, null, 100, 100);
-            return Snapshot(room, metadata);
+            GuildDormRoomData snap = Snapshot(room, metadata);
+            joinedGuildKey = room.GuildKey;
+            joinedTheme = room.Data.ThemeId;
+            joinedChannel = room.Data.ChannelId;
+            snapshot = snap;
         }
+        if (P2PBridge.IsEnabled)
+            P2PBridge.JoinDorm(joinedGuildKey, joinedTheme, joinedChannel);
+        return snapshot;
     }
 
     public static void Joined(GuildDormConnection connection)
     {
+        GuildDormPlayerData? syncData = null;
+        string guildKey = string.Empty;
+        int themeId = 0;
+        int channelId = 0;
         lock (Gate)
         {
             if (!TryPresence(connection, out RoomState? room, out Presence? player)) return;
             player.Joined = true;
             Send(room, new NotifyGuildDormSyncEntities { PlayerDatas = new() { Delta(player.Data) } });
+            syncData = ClonePlayerData(player.Data);
+            guildKey = room.GuildKey;
+            themeId = room.Data.ThemeId;
+            channelId = room.Data.ChannelId;
         }
+        if (syncData is not null)
+            P2PBridge.PublishDormSync(guildKey, themeId, channelId, syncData);
     }
 
     public static object Handle(GuildDormConnection connection, Packet.Request packet)
     {
-        GuildDormRoomService.RequireCurrent(connection);
         if (packet.Name == nameof(GuildDormChangeCharacterRequest))
         {
             int characterId = packet.Deserialize<GuildDormChangeCharacterRequest>().CharacterId;
@@ -154,14 +187,28 @@ public static class GuildDormRoomWorld
                 Require(OwnsRole(connection.Actor, characterId), 20173004);
                 mutation.Player(connection.PlayerId).Dorm.CurrentCharacterId = characterId;
             });
+            GuildDormPlayerData syncData;
+            string guildKey;
+            int themeId;
+            int channelId;
             lock (Gate)
             {
                 Presence player = PresenceFor(connection, out RoomState room);
                 player.Data.CharacterId = characterId;
                 Send(room, new NotifyGuildDormSyncEntities { PlayerDatas = new() { Delta(player.Data) } });
+                syncData = ClonePlayerData(player.Data);
+                guildKey = room.GuildKey;
+                themeId = room.Data.ThemeId;
+                channelId = room.Data.ChannelId;
             }
+            P2PBridge.PublishDormSync(guildKey, themeId, channelId, syncData);
             return new GuildDormChangeCharacterResponse();
         }
+        int? publishedNote = null;
+        string noteGuildKey = string.Empty;
+        int noteThemeId = 0;
+        int noteChannelId = 0;
+        object response;
         lock (Gate)
         {
             Presence player = PresenceFor(connection, out RoomState room);
@@ -169,27 +216,46 @@ public static class GuildDormRoomWorld
             {
                 case nameof(GuildDormFurnitureInteractRequest):
                     InteractFurniture(room, player, packet.Deserialize<GuildDormFurnitureInteractRequest>().FurnitureId);
-                    return new GuildDormFurnitureInteractResponse();
+                    response = new GuildDormFurnitureInteractResponse();
+                    break;
                 case nameof(GuildDormNpcInteractRequest):
                     InteractNpc(room, player, packet.Deserialize<GuildDormNpcInteractRequest>().NpcId);
-                    return new GuildDormNpcInteractResponse();
+                    response = new GuildDormNpcInteractResponse();
+                    break;
                 case nameof(GuildDormPlayNoteRequest):
-                    PlayNote(room, player, packet.Deserialize<GuildDormPlayNoteRequest>().Note);
-                    return new GuildDormPlayNoteResponse();
+                    int note = packet.Deserialize<GuildDormPlayNoteRequest>().Note;
+                    PlayNote(room, player, note);
+                    publishedNote = note;
+                    noteGuildKey = room.GuildKey;
+                    noteThemeId = room.Data.ThemeId;
+                    noteChannelId = room.Data.ChannelId;
+                    response = new GuildDormPlayNoteResponse();
+                    break;
                 default: throw new ServerCodeException("Unsupported guild dorm room request", 20173007);
             }
         }
+        if (publishedNote is int n)
+            P2PBridge.PublishDormNote(noteGuildKey, noteThemeId, noteChannelId, n);
+        return response;
     }
 
     public static void Message(GuildDormConnection connection, string name, byte[] content)
     {
-        GuildDormRoomService.RequireCurrent(connection);
+        GuildDormRoomService.RequireLive(connection);
         try
         {
+            GuildDormPlayerData? syncData = null;
+            int? actionPublish = null;
+            string guildKey = string.Empty;
+            int themeId = 0;
+            int channelId = 0;
             lock (Gate)
             {
                 Presence player = PresenceFor(connection, out RoomState room);
                 Require(player.Activity is PresenceActivity.Idle or PresenceActivity.Action, 20173019);
+                guildKey = room.GuildKey;
+                themeId = room.Data.ThemeId;
+                channelId = room.Data.ChannelId;
                 switch (name)
                 {
                     case nameof(GuildDormSyncPlayerStateMessage):
@@ -199,37 +265,172 @@ public static class GuildDormRoomWorld
                         player.Data.Position = state.Position!;
                         player.Data.State = state.State;
                         Send(room, new NotifyGuildDormSyncEntities { PlayerDatas = new() { Delta(player.Data) } });
+                        syncData = ClonePlayerData(player.Data);
                         break;
                     case nameof(GuildDormPlayActionMessage):
                         int actionId = MessagePackSerializer.Deserialize<GuildDormPlayActionMessage>(content, Packet.InboundOptions).ActionId;
-                        if (actionId == -1) { StopAction(room, player); break; }
+                        if (actionId == -1) { StopAction(room, player); actionPublish = -1; break; }
                         GuildDormPlayActionTable? action = Rows<GuildDormPlayActionTable>().FirstOrDefault(row => row.Id == actionId);
                         long nowTick = Environment.TickCount64;
                         Require(action is not null && nowTick >= player.NextAction, 20173005);
                         player.Activity = new PresenceActivity.Action(actionId, nowTick + checked((long)(action!.Duration * 1000)));
                         player.NextAction = nowTick + checked((long)(action.CoolDown * 1000));
                         Send(room, new NotifyGuildDormPlayAction { PlayerId = player.Data.PlayerId, ActionId = actionId });
+                        actionPublish = actionId;
                         break;
                     default: throw new ServerCodeException("Unsupported guild dorm message", 20173007);
                 }
             }
+            if (syncData is not null)
+                P2PBridge.PublishDormSync(guildKey, themeId, channelId, syncData);
+            if (actionPublish is int act)
+                P2PBridge.PublishDormAction(guildKey, themeId, channelId, act);
         }
         catch (ServerCodeException exception) { connection.Send(new NotifyGuildDormMessageFailed { Code = exception.Code }); }
     }
 
     public static void Exit(GuildDormConnection connection)
     {
+        bool exited = false;
+        bool leaveTopic = false;
+        string guildKey = string.Empty;
+        int themeId = 0;
+        int channelId = 0;
         lock (Gate)
         {
             // A replaced socket's finally must not remove its successor or release its occupancy.
             if (!Rooms.TryGetValue(Key(connection), out RoomState? room)
                 || !room.Players.TryGetValue(connection.PlayerId, out Presence? player)
                 || !ReferenceEquals(player.Connection, connection)) return;
+            guildKey = room.GuildKey;
+            themeId = room.Data.ThemeId;
+            channelId = room.Data.ChannelId;
             Release(room, player);
             room.Players.Remove(connection.PlayerId);
             Send(room, new NotifyGuildDormPlayerExit { PlayerId = player.Data.PlayerId });
             if (room.Players.Count == 0) Rooms.Remove(Key(connection));
             if (Rooms.Count == 0) { timer?.Dispose(); timer = null; }
+            exited = true;
+            leaveTopic = !Rooms.Values.Any(r => string.Equals(r.GuildKey, guildKey, StringComparison.Ordinal) && r.Data.ThemeId == themeId && r.Data.ChannelId == channelId);
+        }
+        if (exited)
+        {
+            P2PBridge.PublishDormExit(guildKey, themeId, channelId);
+            if (leaveTopic)
+                P2PBridge.LeaveDorm(guildKey, themeId, channelId);
+        }
+    }
+
+    /// <summary>
+    /// A room opened before this server knew its own online id has no online name yet: gives it one and joins it.
+    /// </summary>
+    internal static void OnP2PReady()
+    {
+        long[] unnamed;
+        lock (Gate)
+            unnamed = Rooms.Where(pair => string.IsNullOrEmpty(pair.Value.GuildKey)).Select(pair => pair.Key.Guild).Distinct().ToArray();
+        foreach (long guildId in unnamed)
+        {
+            if (Guild.FindById((uint)guildId) is not { Active: true } guild) continue;
+            string guildKey = GuildModule.GetP2PGuildKey(guild);
+            List<(int ThemeId, int ChannelId)> joins = [];
+            lock (Gate)
+                foreach (var pair in Rooms)
+                    if (pair.Key.Guild == guildId && string.IsNullOrEmpty(pair.Value.GuildKey))
+                    {
+                        pair.Value.GuildKey = guildKey;
+                        pair.Value.NextP2PSync = 0;
+                        joins.Add((pair.Value.Data.ThemeId, pair.Value.Data.ChannelId));
+                    }
+            foreach ((int themeId, int channelId) in joins)
+                P2PBridge.JoinDorm(guildKey, themeId, channelId);
+        }
+    }
+
+    internal static void OnP2PDormSync(
+        string guildKey,
+        uint peerUid,
+        int themeId,
+        int channelId,
+        string playerName,
+        int characterId,
+        float x,
+        float y,
+        float z,
+        float angle,
+        int state)
+    {
+        if (!P2PBridge.IsSyntheticPeerUid(peerUid) || state is < 0 or > 2) return;
+        GuildDormRoomPosition pos = new() { X = x, Y = y, Z = z, Angle = angle };
+        if (!Finite(pos)) return;
+        if (!Rows<GuildDormRoleTable>().Any(row => row.Id == characterId)) return;
+        string trimmedName = string.IsNullOrWhiteSpace(playerName) ? "Commandant" : playerName;
+        if (trimmedName.Length > 64) trimmedName = trimmedName[..64];
+        GuildDormPlayerData data = new()
+        {
+            PlayerId = (int)peerUid,
+            PlayerName = trimmedName,
+            CharacterId = characterId,
+            Position = pos,
+            State = state
+        };
+        long nowTick = Environment.TickCount64;
+        lock (Gate)
+        {
+            foreach (RoomState room in Rooms.Values)
+            {
+                if (!string.Equals(room.GuildKey, guildKey, StringComparison.Ordinal) || room.Data.ThemeId != themeId || room.Data.ChannelId != channelId) continue;
+                if (!room.RemotePlayers.ContainsKey(peerUid))
+                {
+                    if (room.RemotePlayers.Count >= 64) continue;
+                    room.NextP2PSync = nowTick; // Whoever just came in does not know yet who is here.
+                }
+                room.RemotePlayers[peerUid] = (data, nowTick);
+                Send(room, new NotifyGuildDormSyncEntities { PlayerDatas = new() { Delta(data) } });
+            }
+        }
+    }
+
+    internal static void OnP2PDormAction(string guildKey, uint peerUid, int themeId, int channelId, int actionId)
+    {
+        if (!P2PBridge.IsSyntheticPeerUid(peerUid)) return;
+        if (actionId != -1 && !Rows<GuildDormPlayActionTable>().Any(row => row.Id == actionId)) return;
+        lock (Gate)
+        {
+            foreach (RoomState room in Rooms.Values)
+            {
+                if (!string.Equals(room.GuildKey, guildKey, StringComparison.Ordinal) || room.Data.ThemeId != themeId || room.Data.ChannelId != channelId) continue;
+                if (!room.RemotePlayers.ContainsKey(peerUid)) continue;
+                Send(room, new NotifyGuildDormPlayAction { PlayerId = (int)peerUid, ActionId = actionId });
+            }
+        }
+    }
+
+    internal static void OnP2PDormNote(string guildKey, uint peerUid, int themeId, int channelId, int note)
+    {
+        if (!P2PBridge.IsSyntheticPeerUid(peerUid) || note <= 0) return;
+        lock (Gate)
+        {
+            foreach (RoomState room in Rooms.Values)
+            {
+                if (!string.Equals(room.GuildKey, guildKey, StringComparison.Ordinal) || room.Data.ThemeId != themeId || room.Data.ChannelId != channelId) continue;
+                if (!room.RemotePlayers.ContainsKey(peerUid)) continue;
+                Send(room, new NotifyGuildDormPlayNoteRequest { Note = note });
+            }
+        }
+    }
+
+    internal static void OnP2PDormExit(string guildKey, uint peerUid, int themeId, int channelId)
+    {
+        if (!P2PBridge.IsSyntheticPeerUid(peerUid)) return;
+        lock (Gate)
+        {
+            foreach (RoomState room in Rooms.Values)
+            {
+                if (!string.Equals(room.GuildKey, guildKey, StringComparison.Ordinal) || room.Data.ThemeId != themeId || room.Data.ChannelId != channelId) continue;
+                if (room.RemotePlayers.Remove(peerUid))
+                    Send(room, new NotifyGuildDormPlayerExit { PlayerId = (int)peerUid });
+            }
         }
     }
 
@@ -305,12 +506,22 @@ public static class GuildDormRoomWorld
     { PlayerId = player.PlayerId, PlayerName = player.PlayerName, CharacterId = player.CharacterId, Position = player.Position, State = player.State };
     private static GuildDormSyncNpcData Delta(GuildDormNpcData npc) => new()
     { Id = npc.Id, Position = npc.Position, PlayerId = npc.PlayerId, LastInteractTime = npc.LastInteractTime, State = npc.State, ActionId = npc.ActionId };
+    private static GuildDormPlayerData ClonePlayerData(GuildDormPlayerData player) => new()
+    {
+        PlayerId = player.PlayerId,
+        PlayerName = player.PlayerName,
+        CharacterId = player.CharacterId,
+        Position = player.Position is null ? new() : new() { X = player.Position.X, Y = player.Position.Y, Z = player.Position.Z, Angle = player.Position.Angle },
+        State = player.State
+    };
     private static GuildDormRoomData Snapshot(RoomState room, GuildDormRoomData metadata) => new()
     {
         DormId = metadata.DormId, RoomId = metadata.RoomId, ChannelId = metadata.ChannelId, ThemeId = metadata.ThemeId,
         NpcGroupId = room.Data.NpcGroupId, BgmIds = metadata.BgmIds, GuildCreateTime = metadata.GuildCreateTime,
-        PlayerDatas = room.Players.Values.Where(player => GuildDormRoomService.IsCurrent(player.Connection)).Select(player => new GuildDormPlayerData
-        { PlayerId = player.Data.PlayerId, PlayerName = player.Data.PlayerName, CharacterId = player.Data.CharacterId, Position = player.Data.Position, State = player.Data.State }).ToList(),
+        PlayerDatas = room.Players.Values.Where(player => GuildDormRoomService.IsCurrent(player.Connection))
+            .Select(player => ClonePlayerData(player.Data))
+            .Concat(room.RemotePlayers.Values.Select(entry => ClonePlayerData(entry.Data)))
+            .ToList(),
         FurnitureDatas = room.Furniture.Values.Select(furniture => new GuildDormFurnitureData
         { Id = furniture.Id, Position = furniture.Position, PlayerId = furniture.PlayerId, LastInteractTime = furniture.LastInteractTime }).ToList(),
         NpcDatas = room.Npcs.Values.Select(npc => new GuildDormNpcData
@@ -583,6 +794,27 @@ public static class GuildDormRoomWorld
                     foreach (Npc npc in room.Npcs.Values)
                         if (AdvanceNpc(npc, now)) (changed ??= new()).Add(Delta(npc.Data));
                     if (changed is not null) Send(room, new NotifyGuildDormSyncEntities { NpcDatas = changed });
+                    if (P2PBridge.IsConnected && !string.IsNullOrEmpty(room.GuildKey) && now >= room.NextP2PSync)
+                    {
+                        room.NextP2PSync = now + P2PSyncIntervalMs;
+                        foreach (Presence player in room.Players.Values)
+                            if (player.Joined)
+                                P2PBridge.PublishDormSync(room.GuildKey, room.Data.ThemeId, room.Data.ChannelId, player.Data);
+                    }
+                    if (room.RemotePlayers.Count > 0)
+                    {
+                        List<long>? expired = null;
+                        foreach (var pair in room.RemotePlayers)
+                            if (now - pair.Value.LastSeen > RemotePlayerTimeoutMs) (expired ??= new()).Add(pair.Key);
+                        if (expired is not null)
+                        {
+                            foreach (long peerId in expired)
+                            {
+                                room.RemotePlayers.Remove(peerId);
+                                Send(room, new NotifyGuildDormPlayerExit { PlayerId = (int)peerId });
+                            }
+                        }
+                    }
                 }
                 catch (Exception exception)
                 {

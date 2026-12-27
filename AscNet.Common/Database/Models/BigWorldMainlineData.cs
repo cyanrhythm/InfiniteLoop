@@ -63,6 +63,13 @@ namespace AscNet.Common.Database
         [BsonElement("custom_param_mark_data")]
         public List<int> CustomParamMarkData { get; set; } = new();
 
+        [BsonElement("finished_bt_nodes")]
+        [BsonDictionaryOptions(DictionaryRepresentation.ArrayOfDocuments)]
+        public Dictionary<int, List<int>> FinishedBtNodes { get; set; } = new();
+
+        [BsonElement("claimed_bigworld_reward_groups")]
+        public List<int> ClaimedBigWorldRewardGroups { get; set; } = new();
+
         public static BigWorldMainlineData LoadOrCreate(long playerId)
         {
             BigWorldMainlineData? existing = collection
@@ -101,6 +108,8 @@ namespace AscNet.Common.Database
 
         public void Save()
         {
+            if (DryRun.Active)
+                return;
             Normalize();
             collection.ReplaceOne(
                 Builders<BigWorldMainlineData>.Filter.Eq(x => x.PlayerId, PlayerId),
@@ -118,6 +127,8 @@ namespace AscNet.Common.Database
             LevelFovDatas ??= new();
             GuideData ??= new();
             CustomParamMarkData ??= new();
+            FinishedBtNodes ??= new();
+            ClaimedBigWorldRewardGroups ??= new();
 
             foreach (BigWorldMainlineStageRecord stage in Stages.Values)
             {

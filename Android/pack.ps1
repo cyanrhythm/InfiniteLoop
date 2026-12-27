@@ -1,10 +1,8 @@
-param([Parameter(Mandatory)][string] $OutputDirectory)
+# Builds and packs a release. The release workflow builds the slow pieces on other machines at the same time and passes them
+# in: -Apk is the signed app (pack-apk.ps1), -ServerBuild a folder with the server archive, its parts/ and their manifest
+# (pack-server.ps1). Without them they are built here.
+param([Parameter(Mandatory)][string] $OutputDirectory, [string] $Apk, [string] $ServerBuild)
 $ErrorActionPreference = 'Stop'
-
-$signingNames = @('ASCNET_KEYSTORE', 'ASCNET_KEYSTORE_PASSWORD', 'ASCNET_KEY_ALIAS', 'ASCNET_KEY_PASSWORD')
-$missing = @($signingNames | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
-if ($missing.Count -gt 0) { throw "Release signing configuration is missing: $($missing -join ', ')" }
-if (-not (Test-Path -LiteralPath $env:ASCNET_KEYSTORE -PathType Leaf)) { throw 'Release signing configuration: keystore file not found.' }
 
 function Invoke-Checked([string] $Tool, [string[]] $Arguments) {
     & $Tool @Arguments
@@ -39,10 +37,12 @@ function New-SplitArchives([string] $Package, [string] $Directory) {
             $archive.Dispose()
         }
     }
-    $runtimeParts = @('runtime/debs', 'runtime/wheels', 'runtime/requirements.lock')
+    $runtimeParts = @('runtime/debs', 'runtime/termux', 'runtime/wheels', 'runtime/requirements.lock')
+    # The app itself stays out: the phone already has it (setup.sh and update-runtime.sh never use it), and it is published
+    # on its own and in Infinite-Loop-Android.zip.
     $entries = @(Get-ChildItem -LiteralPath $Package -File -Recurse -Force | Where-Object { $_.Name -ne 'SHA256SUMS' } | ForEach-Object {
         [pscustomobject]@{ Full = $_.FullName; Name = $_.FullName.Substring($Package.Length + 1).Replace('\', '/') }
-    })
+    } | Where-Object { $_.Name -ne 'Infinite-Loop.apk' })
     $runtimeEntries = @($entries | Where-Object { $entry = $_; @($runtimeParts | Where-Object { $entry.Name -eq $_ -or $entry.Name.StartsWith("$_/") }).Count -gt 0 })
     $serverEntries = @($entries | Where-Object { $runtimeEntries.Name -notcontains $_.Name })
     if ($runtimeEntries.Count -eq 0 -or $serverEntries.Count -eq 0) { throw 'Cannot split the release archive.' }
@@ -52,12 +52,14 @@ function New-SplitArchives([string] $Package, [string] $Directory) {
     $idBytes = [Text.UTF8Encoding]::new($false).GetBytes((($idLines -join "`n") + "`n"))
     $id = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($idBytes)) -replace '-', '').ToLowerInvariant()
     $server = Join-Path $Directory 'Infinite-Loop-Server.zip'
+    $setup = Join-Path $Directory 'Infinite-Loop-Setup.zip'
     $runtime = Join-Path $Directory 'Infinite-Loop-Runtime.zip'
     $idFile = Join-Path $Directory 'Infinite-Loop-Runtime.id'
     New-ZipFromFiles $server @($serverEntries | Sort-Object { $_.Name } -CaseSensitive)
+    New-ZipFromFiles $setup @($serverEntries | Where-Object { $_.Name -ne 'server-arm64.tar.gz' } | Sort-Object { $_.Name } -CaseSensitive)
     New-ZipFromFiles $runtime @($runtimeEntries | Sort-Object { $_.Name } -CaseSensitive)
     [IO.File]::WriteAllText($idFile, $id + "`n", [Text.UTF8Encoding]::new($false))
-    [pscustomobject]@{ Server = $server; Runtime = $runtime; IdFile = $idFile; Id = $id }
+    [pscustomobject]@{ Server = $server; Setup = $setup; Runtime = $runtime; IdFile = $idFile; Id = $id }
 }
 
 $root = Split-Path $PSScriptRoot -Parent
@@ -70,7 +72,27 @@ $null = New-Item -ItemType Directory -Path $package
 
 try {
 
-& (Join-Path $PSScriptRoot 'pack-server.ps1') -Archive (Join-Path $package 'server-arm64.tar.gz')
+# The app comes first: a missing signing key stops the run before the slow server build.
+$packagedApk = Join-Path $package 'Infinite-Loop.apk'
+if ($Apk) {
+    Copy-Item -LiteralPath $Apk -Destination $packagedApk
+    & (Join-Path $PSScriptRoot 'tools/verify-apk.ps1') -Apk $packagedApk
+} else {
+    & (Join-Path $PSScriptRoot 'pack-apk.ps1') -Apk $packagedApk
+}
+
+# The server archive is also published as parts (server_parts.py), listed in Infinite-Loop-Server.parts: an app that has
+# the unchanged parts downloads only the others. They stay out of the package and its archives.
+$serverParts = Join-Path $stage 'server-parts'
+$serverPartsList = Join-Path $stage 'Infinite-Loop-Server.parts'
+$serverArchive = Join-Path $package 'server-arm64.tar.gz'
+if ($ServerBuild) {
+    Copy-Item -LiteralPath (Join-Path $ServerBuild 'server-arm64.tar.gz') -Destination $serverArchive
+    Copy-Item -LiteralPath (Join-Path $ServerBuild 'parts') -Destination $serverParts -Recurse
+    Copy-Item -LiteralPath (Join-Path $ServerBuild 'Infinite-Loop-Server.parts') -Destination $serverPartsList
+} else {
+    & (Join-Path $PSScriptRoot 'pack-server.ps1') -Archive $serverArchive -PartsDirectory $serverParts -Manifest $serverPartsList
+}
 
 # The ARM64 workflow prepares and tests the complete offline dependency set before signing.
 $python = if ($env:ASCNET_PYTHON) { $env:ASCNET_PYTHON } elseif (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { 'python3' }
@@ -85,27 +107,30 @@ Invoke-Checked $python @((Join-Path $PSScriptRoot 'wheelhouse.py'), 'verify', '-
 Invoke-Checked $python @((Join-Path $PSScriptRoot 'debbundle.py'), 'check', '--out', $debs)
 
 $launcher = Join-Path $PSScriptRoot 'launcher'
-Invoke-Checked (Join-Path $PSScriptRoot 'gradle.ps1') @('-p', $launcher, ':app:assembleRelease', '--console=plain', '--no-daemon')
-Copy-Item -LiteralPath (Join-Path $launcher 'app/build/outputs/apk/release/app-release.apk') -Destination (Join-Path $package 'Infinite-Loop.apk')
-$sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
-$signer = Get-ChildItem -LiteralPath (Join-Path $sdk 'build-tools') -Directory | Sort-Object { [version]($_.Name -replace '-.*$','') } -Descending | ForEach-Object { Join-Path $_.FullName 'apksigner.bat' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if (-not $signer) { throw 'Android SDK apksigner not found.' }
-Invoke-Checked $signer @('verify', '--verbose', (Join-Path $package 'Infinite-Loop.apk'))
 $setup = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'setup.sh')).Replace("`r`n", "`n")
 [IO.File]::WriteAllText((Join-Path $package 'setup.sh'), $setup, [Text.UTF8Encoding]::new($false))
 $appConfig = Get-Content -LiteralPath (Join-Path $launcher 'app/build.gradle.kts') -Raw
-if ($appConfig -notmatch '(?m)^\s*versionName = "([0-9.]+)"') { throw 'Cannot determine the Android runtime version.' }
+if ($appConfig -notmatch '(?m)^\s*versionName = "((?:[A-Za-z]{1,16})?[0-9]{1,6}(?:\.[0-9]{1,6}){0,3}(?:-[0-9]{1,6}|-[A-Za-z]{1,16}(?:[.-]?[0-9]{1,6})?)?)"') { throw 'Cannot determine the Android runtime version.' }
 [IO.File]::WriteAllText((Join-Path $package 'runtime-version.txt'), $Matches[1] + "`n", [Text.UTF8Encoding]::new($false))
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination $package
 Copy-Runtime (Join-Path $PSScriptRoot 'runtime') (Join-Path $package 'runtime')
 
-# These three are not in the repository. The Android release workflow builds the first two on an ARM64 runner and puts them
-# in Android/runtime before this script runs; the third comes from the pinned Shizuku release, checked by hash.
+# These four are not in the repository. The Android release workflow builds the first three on an ARM64 runner and puts them
+# in Android/runtime before this script runs; the fourth comes from the pinned Shizuku release, checked by hash.
 $packageRuntime = Join-Path $package 'runtime'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'outbound_proxy.py') -Destination $packageRuntime
 $detector = Join-Path $packageRuntime 'moddetect-aarch64'
 $wheel = Join-Path $packageRuntime 'wheels/unitypy-1.25.2-cp312-cp312-linux_aarch64.whl'
-foreach ($built in $detector, $wheel) {
+$onlinePlay = Join-Path $packageRuntime 'ascnet-p2p-aarch64'
+foreach ($built in $detector, $wheel, $onlinePlay) {
     if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "Missing $(Split-Path $built -Leaf): build it first (see .github/workflows/android-release.yml)." }
+}
+$p2pLicenses = Join-Path $packageRuntime 'licenses/netwatch'
+$null = New-Item -ItemType Directory -Force -Path $p2pLicenses
+foreach ($name in 'LICENSE-APACHE', 'LICENSE-MIT') {
+    if (-not (Test-Path -LiteralPath (Join-Path $p2pLicenses $name) -PathType Leaf)) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../AscNet.P2P/vendor/netwatch/$name") -Destination $p2pLicenses
+    }
 }
 $shizukuApk = 'shizuku-v13.6.0.r1086.2650830c-release.apk'
 $shizukuSha256 = '6e273ab0e991c4e79bc8b1bbb9b9dd739ccac1a8712a541a214078886b7b790f'
@@ -114,22 +139,31 @@ $apkPath = Join-Path $stage $shizukuApk
 Invoke-WebRequest -Uri "https://github.com/RikkaApps/Shizuku/releases/download/v13.6.0/$shizukuApk" -OutFile $apkPath
 if ((Get-FileHash -LiteralPath $apkPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $shizukuSha256) { throw 'Shizuku release APK does not match its pinned hash.' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$apk = [IO.Compression.ZipFile]::OpenRead($apkPath)
+$shizukuZip = [IO.Compression.ZipFile]::OpenRead($apkPath)
 try {
     $dexPath = Join-Path $packageRuntime 'rish/rish_shizuku.dex'
     $null = New-Item -ItemType Directory -Force -Path (Split-Path $dexPath -Parent)
-    [IO.Compression.ZipFileExtensions]::ExtractToFile($apk.GetEntry('assets/rish_shizuku.dex'), $dexPath, $true)
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($shizukuZip.GetEntry('assets/rish_shizuku.dex'), $dexPath, $true)
 } finally {
-    $apk.Dispose()
+    $shizukuZip.Dispose()
 }
 if ((Get-FileHash -LiteralPath $dexPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $rishDexSha256) { throw 'rish_shizuku.dex does not match its pinned hash.' }
 # What was copied must still be complete: the lock is satisfiable from the bundled wheels alone and every bundled package is intact.
 Invoke-Checked $python @((Join-Path $PSScriptRoot 'wheelhouse.py'), 'verify', '--wheels', (Join-Path $packageRuntime 'wheels'),
     '--lock', (Join-Path $packageRuntime 'requirements.lock'))
 Invoke-Checked $python @((Join-Path $PSScriptRoot 'debbundle.py'), 'check', '--out', (Join-Path $packageRuntime 'debs'))
+# Termux packages and the Ubuntu image (termuxbundle.py): optional, so a runtime built before them still packs.
+$termuxBundle = Join-Path $packageRuntime 'termux'
+if (Test-Path -LiteralPath (Join-Path $termuxBundle 'MANIFEST.json') -PathType Leaf) {
+    Invoke-Checked $python @((Join-Path $PSScriptRoot 'termuxbundle.py'), 'check', '--out', $termuxBundle)
+}
 Copy-Item -LiteralPath (Join-Path $root 'Scripts/pgr_gm_bundle.py') -Destination $package
 Copy-Item -LiteralPath (Join-Path $root 'Scripts/pgr_bundles.py') -Destination $package
-Copy-Item -LiteralPath (Join-Path $root 'Mods') -Destination (Join-Path $package 'Mods') -Recurse
+Copy-Item -LiteralPath (Join-Path $root 'Scripts/pgr_prerelease.py') -Destination $package
+$packageMods = Join-Path $package 'Mods'
+[void][IO.Directory]::CreateDirectory($packageMods)
+Get-ChildItem -LiteralPath (Join-Path $root 'Mods') -Force |
+    Copy-Item -Destination $packageMods -Recurse
 
 function Write-Manifest([string] $Directory, [string] $Path, [string[]] $Extra = @()) {
     $files = @(Get-ChildItem -LiteralPath $Directory -File -Recurse | Where-Object {
@@ -147,17 +181,19 @@ Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zip
 
 $split = New-SplitArchives $package $stage
 $serverZip = $split.Server
+$setupZip = $split.Setup
 $runtimeZip = $split.Runtime
 $runtimeIdFile = $split.IdFile
 
 foreach ($item in Get-ChildItem -LiteralPath $package) {
     if (Test-Path -LiteralPath (Join-Path $out $item.Name)) { throw "Output already exists: $($item.Name)" }
 }
-foreach ($name in 'Infinite-Loop-Android.zip', 'Infinite-Loop-Server.zip', 'Infinite-Loop-Runtime.zip', 'Infinite-Loop-Runtime.id') {
+foreach ($name in 'Infinite-Loop-Android.zip', 'Infinite-Loop-Server.zip', 'Infinite-Loop-Setup.zip', 'Infinite-Loop-Runtime.zip', 'Infinite-Loop-Runtime.id', 'Infinite-Loop-Server.parts') {
     if (Test-Path -LiteralPath (Join-Path $out $name)) { throw "Output already exists: $name" }
 }
 Copy-Item -Path (Join-Path $package '*') -Destination $out -Recurse
-Copy-Item -LiteralPath $zip, $serverZip, $runtimeZip, $runtimeIdFile -Destination $out
+Copy-Item -LiteralPath $zip, $serverZip, $setupZip, $runtimeZip, $runtimeIdFile, $serverPartsList -Destination $out
+Copy-Item -Path (Join-Path $serverParts 'server-part-*.tar.gz') -Destination $out
 Write-Manifest $out (Join-Path $out 'SHA256SUMS')
 Write-Output "Release package: $(Join-Path $out 'Infinite-Loop-Android.zip')"
 } finally {
