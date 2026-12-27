@@ -47,6 +47,11 @@ const columns: DataTableColumn[] = [
           <p>在角色拉满的基础上按推荐配置穿戴武器与意识（不会自动升级装备）。</p>
           <el-button @click="runAction('characters-max-gear', '角色拉满并穿戴推荐装备')">拉满并穿推荐装备</el-button>
         </div>
+        <div class="gm-action-card">
+          <h4>专属辅助机</h4>
+          <p>为所有拥有专属辅助机的角色发放对应辅助机，拉满等级、品阶、星级、超频与技能并装备给对应角色。</p>
+          <el-button type="success" plain @click="runAction('exclusive-cubs', '专属辅助机全发放拉满')">发放并拉满专属辅助机</el-button>
+        </div>
       </div>
 
       <div class="gm-action-row gm-action-row--between gm-mt-16">

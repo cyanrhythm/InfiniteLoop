@@ -1185,20 +1185,21 @@ namespace AscNet.SDKServer.Controllers
                 return new { switched = false, bootstrapped = false, restored = false, activeProfile = mode, message = "SDK 数据目录不存在，跳过缓存切换。" };
 
             GameSettings settings = LoadGameSettings();
-            string prev = (settings.SdkActiveProfile ?? string.Empty).Trim();
-            if (prev is not ("official" or "offline"))
-            {
-                SdkCacheInfo? currentInfo = ReadSdkCache(dataDir);
-                SdkAccountInfo? last = currentInfo?.Accounts.FirstOrDefault(account => account.Cuid == currentInfo.LastLoginCuid);
-                prev = last?.Kind ?? string.Empty;
-            }
-            if (prev is "official" or "offline")
-                SaveSdkProfile(dataDir, profileRoot, prev);
+            SdkCacheInfo? currentInfo = ReadSdkCache(dataDir);
+            string currentLastCuid = currentInfo?.LastLoginCuid ?? string.Empty;
+            SdkAccountInfo? currentLast = string.IsNullOrEmpty(currentLastCuid)
+                ? null
+                : currentInfo?.Accounts.FirstOrDefault(account => account.Cuid == currentLastCuid);
+            // Save using the account actually active in the cache, not the stored mode:
+            // the user may have launched the official client outside GM in the meantime.
+            if (currentLast?.Kind is "official" or "offline")
+                SaveSdkProfile(dataDir, profileRoot, currentLast.Kind);
 
             string targetFiles = Path.Combine(profileRoot, mode, "files");
             bool restored = false;
             bool bootstrapped = false;
-            if (File.Exists(Path.Combine(targetFiles, "KRSDKUserCache.json")))
+            bool targetHasAccount = ReadSdkCache(targetFiles)?.Accounts.Any(account => account.Kind == mode) == true;
+            if (targetHasAccount)
             {
                 RestoreSdkProfile(dataDir, profileRoot, mode);
                 restored = true;
@@ -1208,6 +1209,8 @@ namespace AscNet.SDKServer.Controllers
                 SaveSdkProfile(dataDir, profileRoot, mode);
                 bootstrapped = true;
             }
+            if ((restored || bootstrapped) && TryPrepareSdkCacheForMode(dataDir, mode))
+                SaveSdkProfile(dataDir, profileRoot, mode);
 
             settings = LoadGameSettings();
             settings.SdkActiveProfile = mode;

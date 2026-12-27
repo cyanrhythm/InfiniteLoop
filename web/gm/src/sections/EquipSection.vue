@@ -58,6 +58,13 @@ const columns: DataTableColumn[] = [
           <p>调用 /equip max all，升满角色当前穿戴的武器与意识。</p>
           <el-button @click="executeCommand('equip', ['max', 'all'], '升满已穿戴装备')">升满已穿戴</el-button>
         </div>
+        <div class="gm-action-card">
+          <h4>武器共鸣</h4>
+          <p>给全部可共鸣武器（6★）添加三个武器共鸣：死线计时、零落耀光、超算闪电。</p>
+          <el-button type="success" plain @click="runAction('weapon-resonances', '全部武器添加三个共鸣')">
+            全部武器添加三共鸣
+          </el-button>
+        </div>
       </div>
 
       <div class="gm-action-row gm-action-row--between gm-mt-16">

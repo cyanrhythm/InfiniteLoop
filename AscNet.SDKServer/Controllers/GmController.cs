@@ -620,6 +620,8 @@ namespace AscNet.SDKServer.Controllers
                 case "items-max": return RunCommand(session, "item", "add", "all", "max");
                 case "guides-skip": return SkipCommonGuides(session);
                 case "newbie-tasks": return GmTaskActions.CompleteNoviceTasks(session);
+                case "exclusive-cubs": return GmPartnerActions.GrantExclusivePartnersMaxed(session);
+                case "weapon-resonances": return GmEquipActions.ApplyStandardWeaponResonances(session);
                 case "all-content": return RunAllContent(session);
                 default: throw new InvalidOperationException($"Unknown action '{action}'.");
             }
@@ -761,6 +763,8 @@ namespace AscNet.SDKServer.Controllers
             Add("主线全通", () => ExecuteAction(session, "stages-all"));
             Add("跳过通用引导", () => ExecuteAction(session, "guides-skip"));
             Add("新手任务全完成", () => ExecuteAction(session, "newbie-tasks"));
+            Add("专属辅助机", () => ExecuteAction(session, "exclusive-cubs"));
+            Add("武器共鸣", () => ExecuteAction(session, "weapon-resonances"));
             return string.Join("\n", parts);
         }
 

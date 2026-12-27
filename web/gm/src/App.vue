@@ -28,6 +28,7 @@ import PlayersSection from './sections/PlayersSection.vue';
 import CharactersSection from './sections/CharactersSection.vue';
 import EquipSection from './sections/EquipSection.vue';
 import ItemsSection from './sections/ItemsSection.vue';
+import ItemGrantSection from './sections/ItemGrantSection.vue';
 import CosmeticsSection from './sections/CosmeticsSection.vue';
 import MailSection from './sections/MailSection.vue';
 import ProgressSection from './sections/ProgressSection.vue';
@@ -221,6 +222,7 @@ onBeforeUnmount(() => {
           <CharactersSection />
           <EquipSection />
           <ItemsSection />
+          <ItemGrantSection />
           <CosmeticsSection />
           <MailSection />
           <ProgressSection />

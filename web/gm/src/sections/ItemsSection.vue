@@ -3,16 +3,10 @@ import { computed, ref } from 'vue';
 import { Box } from '@element-plus/icons-vue';
 import DataTable from '../components/DataTable.vue';
 import SectionCard from '../components/SectionCard.vue';
-import { detail, editItem, quickItem, runAction, searchCatalog, toast } from '../store';
+import { detail, jumpToSection, openItemGrant, quickItem, runAction } from '../store';
 import { tableRows } from '../utils';
-import type { DataTableColumn, ItemCatalogItem } from '../types';
+import type { DataTableColumn } from '../types';
 
-const itemId = ref<number | null>(null);
-const itemName = ref('');
-const itemEnName = ref('');
-const itemSearchText = ref('');
-const count = ref(100);
-const mode = ref<'add' | 'remove' | 'set'>('add');
 const filter = ref('');
 
 const rows = computed(() => {
@@ -38,38 +32,12 @@ const columns: DataTableColumn[] = [
   { field: 'actions', label: '操作', width: 220, sortable: false, slot: 'actions' },
 ];
 
-async function fetchItemSuggestions(queryString: string, cb: (items: Array<{ value: string; item: ItemCatalogItem }>) => void) {
-  const items = await searchCatalog(queryString.trim());
-  cb(items.slice(0, 30).map((item) => ({ value: item.name, item })));
-}
-
-function onSuggestionSelect(suggestion: Record<string, any>) {
-  const item = suggestion.item as ItemCatalogItem | undefined;
-  if (!item) return;
-  itemId.value = item.id;
-  itemName.value = item.name;
-  itemEnName.value = item.enName;
-  itemSearchText.value = item.name;
-}
-
-function selectRow(row: Record<string, any>) {
-  itemId.value = Number(row.id);
-  itemName.value = String(row.name);
-  itemEnName.value = String(row.enName || '');
-  itemSearchText.value = itemName.value;
-  count.value = 100;
-}
-
-async function apply() {
-  if (!itemId.value || !Number.isFinite(count.value) || count.value < 0) {
-    toast('请输入有效的道具 ID 和数量', 'warning');
-    return;
-  }
-  await editItem(itemId.value, count.value, mode.value);
-}
-
 async function addQuick(item: Record<string, any>, value: number, action: 'add' | 'remove') {
   await quickItem(Number(item.id), action, value);
+}
+
+function grantFromRow(row: Record<string, any>) {
+  openItemGrant({ id: Number(row.id), name: String(row.name), enName: String(row.enName || '') });
 }
 </script>
 
@@ -84,51 +52,15 @@ async function addQuick(item: Record<string, any>, value: number, action: 'add' 
           <el-button type="success" plain @click="runAction('items-max', '全部道具拉满')">全部道具拉满</el-button>
         </div>
         <div class="gm-action-card">
-          <h4>搜索与编辑</h4>
-          <p>在上方表单输入道具 ID，或在「搜索道具」里输入中文名 / 英文名 / ID，从 3000+ 道具表的联想结果中选择，再按增加 / 减少 / 设为修改。</p>
+          <h4>道具检索发放</h4>
+          <p>在专门的「道具检索发放」页面搜索 ID / 中文名 / 英文名，并直接增加、减少或设置数量。</p>
+          <el-button @click="jumpToSection('sec-item-grant')">打开检索发放</el-button>
         </div>
         <div class="gm-action-card">
           <h4>当前背包</h4>
           <p>当前显示 {{ rows.length }} / {{ detail.inventory.length }} 个道具；数量会按道具表上限自动裁剪。</p>
           <el-input v-model="filter" placeholder="筛选道具 ID / 中文名 / 英文名" clearable />
         </div>
-      </div>
-
-      <div class="gm-form-grid gm-mt-20">
-        <el-form-item label="道具 ID" class="gm-col-12 gm-col-sm-2">
-          <el-input :model-value="itemId ?? ''" placeholder="例如 2" @update:model-value="itemId = Number($event) || null" />
-        </el-form-item>
-        <el-form-item label="搜索道具（中文名 / 英文名 / ID）" class="gm-col-12 gm-col-sm-4">
-          <el-autocomplete
-            v-model="itemSearchText"
-            class="gm-full-width"
-            :fetch-suggestions="fetchItemSuggestions"
-            :trigger-on-focus="true"
-            clearable
-            placeholder="输入名称或 ID 搜索，例如：黑卡 或 62738"
-            @select="onSuggestionSelect"
-          >
-            <template #default="{ item }">
-              <div class="gm-suggestion">
-                <span class="gm-suggestion-name">{{ item.item.name }}</span>
-                <span class="gm-suggestion-meta">ID {{ item.item.id }} · {{ item.item.enName }}</span>
-              </div>
-            </template>
-          </el-autocomplete>
-        </el-form-item>
-        <el-form-item label="数量" class="gm-col-12 gm-col-sm-2">
-          <el-input-number v-model="count" :min="0" :step="10" controls-position="right" class="gm-full-width" />
-        </el-form-item>
-        <el-form-item label="操作" class="gm-col-12 gm-col-sm-2">
-          <el-select v-model="mode" class="gm-full-width">
-            <el-option label="增加" value="add" />
-            <el-option label="减少" value="remove" />
-            <el-option label="设为" value="set" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label=" " class="gm-col-12 gm-col-sm-2">
-          <el-button type="primary" @click="apply">应用修改</el-button>
-        </el-form-item>
       </div>
 
       <DataTable
@@ -144,7 +76,7 @@ async function addQuick(item: Record<string, any>, value: number, action: 'add' 
         <template #count="{ row }"><strong class="gm-tabular">{{ row.count }}</strong></template>
         <template #actions="{ row }">
           <div class="gm-row-actions">
-            <el-button size="small" @click="selectRow(row)">选中</el-button>
+            <el-button size="small" @click="grantFromRow(row)">发放</el-button>
             <el-button size="small" type="success" plain @click="addQuick(row, 100, 'add')">+100</el-button>
             <el-button size="small" type="danger" plain @click="addQuick(row, 100, 'remove')">-100</el-button>
           </div>

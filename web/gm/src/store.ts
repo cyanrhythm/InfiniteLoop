@@ -34,6 +34,7 @@ export const logLines = ref(200);
 export const commands = ref<CommandInfo[]>([]);
 export const gameSettings = ref<GameSettings | null>(null);
 let autoSelectFirstPlayer = true;
+export const itemGrantPreset = ref<{ id: number; name: string; enName?: string } | null>(null);
 export const catalog = ref<ItemCatalogItem[]>([]);
 export const catalogQuery = ref('');
 export const catalogLoading = ref(false);
@@ -446,8 +447,13 @@ export function jumpToSection(id: string) {
   }, 30);
 }
 
+export function openItemGrant(item: { id: number; name: string; enName?: string }) {
+  itemGrantPreset.value = item;
+  jumpToSection('sec-item-grant');
+}
+
 export function syncActiveSectionOnScroll() {
-  const ids = ['sec-server', 'sec-players', 'sec-characters', 'sec-equips', 'sec-items', 'sec-cosmetics', 'sec-mail', 'sec-progress', 'sec-console', 'sec-ops', 'sec-settings'];
+  const ids = ['sec-server', 'sec-players', 'sec-characters', 'sec-equips', 'sec-items', 'sec-item-grant', 'sec-cosmetics', 'sec-mail', 'sec-progress', 'sec-console', 'sec-ops', 'sec-settings'];
   let current = ids[0];
   for (const id of ids) {
     const element = document.getElementById(id);
